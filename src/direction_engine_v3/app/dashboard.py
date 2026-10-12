@@ -50,6 +50,9 @@ P2_2D_LABEL_HEALTH_MAX_LIMIT = 100
 P2_2D_LABEL_BACKLOG_SCAN_MAX = 5_000
 SOL5M_PROSPECTIVE_SAMPLE_DEFAULT_LIMIT = 20
 SOL5M_PROSPECTIVE_SAMPLE_MAX_LIMIT = 100
+STRUCTURAL_COMPLETE_SET_DEFAULT_LIMIT = 25
+STRUCTURAL_COMPLETE_SET_MAX_LIMIT = 100
+STRUCTURAL_COMPLETE_SET_EVENT_LIMIT = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +493,74 @@ def build_sol5m_prospective_evidence(
         "hard_max_limit": SOL5M_PROSPECTIVE_SAMPLE_MAX_LIMIT,
         "summary": summary,
         "samples": list(samples),
+    }
+
+
+def build_structural_complete_set_opportunities(
+    *, limit: str | None = None
+) -> dict[str, object]:
+    """Return bounded read-only P3.0 5-share complete-set scanner evidence."""
+
+    bounded_limit = _safe_limit(
+        limit,
+        default=STRUCTURAL_COMPLETE_SET_DEFAULT_LIMIT,
+        maximum=STRUCTURAL_COMPLETE_SET_MAX_LIMIT,
+    )
+    data_dir = runtime_data_dir()
+    shadow = SQLiteShadowRepository(data_dir / "shadow_evidence.sqlite3", read_only=True)
+    try:
+        events = shadow.latest_events(
+            event_type="STRUCTURAL_COMPLETE_SET_SCAN",
+            limit=STRUCTURAL_COMPLETE_SET_EVENT_LIMIT,
+        )
+    except ShadowStorageUnavailable as exc:
+        return {
+            "status": "STRUCTURAL_COMPLETE_SET_SCANNER_NOT_INITIALIZED",
+            "version": "P3_0_5_SHARE_COMPLETE_SET_V1",
+            "label": "PAPER / SHADOW — NO REAL ORDER",
+            "reason": str(exc),
+            "real_order_submission": False,
+            "paper_canary_enabled": False,
+            "bounded": True,
+            "limit": bounded_limit,
+            "hard_max_limit": STRUCTURAL_COMPLETE_SET_MAX_LIMIT,
+            "policy": _structural_complete_set_policy_payload(),
+            "summary": _structural_complete_set_summary(()),
+            "opportunities": [],
+            "recent_scans": [],
+        }
+    payloads = [
+        _structural_complete_set_payload(event)
+        for event in events
+        if isinstance(event.get("payload"), dict)
+    ]
+    ordered_opportunities = [
+        payload
+        for payload in payloads
+        if payload.get("status") in {"CANDIDATE", "WATCHLIST"}
+    ]
+    ordered_opportunities.sort(
+        key=lambda payload: (
+            _decimal_sort_key(payload.get("complete_set_cost_5")),
+            str(payload.get("observed_at", "")),
+        )
+    )
+    return {
+        "status": "STRUCTURAL_COMPLETE_SET_SCANNER_READY",
+        "version": "P3_0_5_SHARE_COMPLETE_SET_V1",
+        "label": "PAPER / SHADOW — NO REAL ORDER",
+        "real_order_submission": False,
+        "paper_canary_enabled": False,
+        "training_started": False,
+        "model_promotion_changed": False,
+        "paper_execution_permission_changed": False,
+        "bounded": True,
+        "limit": bounded_limit,
+        "hard_max_limit": STRUCTURAL_COMPLETE_SET_MAX_LIMIT,
+        "policy": _structural_complete_set_policy_payload(),
+        "summary": _structural_complete_set_summary(tuple(payloads)),
+        "opportunities": ordered_opportunities[:bounded_limit],
+        "recent_scans": payloads[:bounded_limit],
     }
 
 
@@ -1393,6 +1464,72 @@ def _paper_trades_for_directional_bucket(
         )
     except Exception:
         return ()
+
+
+def _structural_complete_set_policy_payload() -> dict[str, object]:
+    return {
+        "target_shares": "5",
+        "candidate_complete_set_cost_max": "0.85",
+        "watchlist_complete_set_cost_max": "0.90",
+        "paper_canary_default_enabled": False,
+        "paper_canary_constraints": {
+            "enabled_by_default": False,
+            "max_open_sets": 1,
+            "minimum_shares": "5",
+            "martingale_or_recovery_sizing": False,
+            "requires_explicit_config": True,
+        },
+    }
+
+
+def _structural_complete_set_payload(event: dict[str, object]) -> dict[str, object]:
+    payload = cast(dict[str, object], event["payload"])
+    row = dict(payload)
+    row["event_id"] = event.get("event_id")
+    row["bucket_key"] = event.get("bucket_key")
+    row["observed_at"] = row.get("observed_at") or event.get("observed_at")
+    row.setdefault("real_order_submission", False)
+    row.setdefault("paper_canary_enabled", False)
+    return row
+
+
+def _structural_complete_set_summary(
+    payloads: Sequence[dict[str, object]],
+) -> dict[str, object]:
+    status_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+    costs: list[Decimal] = []
+    latest: str | None = None
+    for payload in payloads:
+        status = str(payload.get("status", "UNKNOWN"))
+        reason = str(payload.get("reason", "UNKNOWN"))
+        status_counts[status] = status_counts.get(status, 0) + 1
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        if status in {"CANDIDATE", "WATCHLIST"}:
+            _append_decimal(costs, payload.get("complete_set_cost_5"))
+        observed_at = payload.get("observed_at")
+        if isinstance(observed_at, str) and (latest is None or observed_at > latest):
+            latest = observed_at
+    return {
+        "total_scans": len(payloads),
+        "candidate_count": status_counts.get("CANDIDATE", 0),
+        "watchlist_count": status_counts.get("WATCHLIST", 0),
+        "abstain_count": status_counts.get("ABSTAIN", 0),
+        "status_counts": status_counts,
+        "reason_counts": reason_counts,
+        "best_complete_set_cost": str(min(costs)) if costs else None,
+        "latest_observed_at": latest,
+        "paper_canary_justified": bool(status_counts.get("CANDIDATE", 0)),
+    }
+
+
+def _decimal_sort_key(raw: object) -> Decimal:
+    if raw is None:
+        return Decimal("Infinity")
+    try:
+        return Decimal(str(raw))
+    except Exception:
+        return Decimal("Infinity")
 
 
 def _safe_hours(raw: str | None, *, default: int = 24, maximum: int = 72) -> int:

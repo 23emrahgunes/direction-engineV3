@@ -25,6 +25,7 @@ from direction_engine_v3.app.dashboard import (
     build_paper_summary,
     build_shadow_status,
     build_sol5m_prospective_evidence,
+    build_structural_complete_set_opportunities,
     get_paper_trade,
     list_paper_abstains,
     list_paper_trades,
@@ -270,6 +271,14 @@ async def sol5m_prospective_evidence(request: web.Request) -> web.Response:
     )
 
 
+async def structural_complete_set_opportunities(request: web.Request) -> web.Response:
+    return await _json_from_builder(
+        request,
+        build_structural_complete_set_opportunities,
+        limit=request.query.get("limit"),
+    )
+
+
 def create_app() -> web.Application:
     app = web.Application()
     app.cleanup_ctx.append(dashboard_api_executor)
@@ -308,6 +317,11 @@ def create_app() -> web.Application:
     app.router.add_get(
         "/api/directional/sol5m/prospective-evidence",
         sol5m_prospective_evidence,
+        allow_head=False,
+    )
+    app.router.add_get(
+        "/api/structural/complete-set/opportunities",
+        structural_complete_set_opportunities,
         allow_head=False,
     )
     return app

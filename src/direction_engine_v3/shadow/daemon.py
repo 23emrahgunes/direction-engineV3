@@ -32,6 +32,7 @@ from direction_engine_v3.config import (
     LIVE_AUTO_ARM,
     LIVE_TRADING_ENABLED,
     PAPER_INITIAL_EQUITY_USDC,
+    STRUCTURAL_PAPER_CANARY_ENABLED,
 )
 from direction_engine_v3.domain import (
     Asset,
@@ -146,9 +147,11 @@ from direction_engine_v3.strategies.directional import (
     build_directional_decision_audit,
 )
 from direction_engine_v3.strategies.structural_arb import (
+    CompleteSetScannerPolicy,
     StructuralAction,
     StructuralOpportunity,
     StructuralPolicy,
+    scan_5_share_complete_set,
     scan_complete_set,
 )
 
@@ -2372,6 +2375,68 @@ class ShadowDaemon:
         down_fee = state.down_fee_schedule or state.fee_schedule
         if up_fee is None or down_fee is None:
             raise RuntimeError("structural fee schedules disappeared after validation")
+        try:
+            thick_scan = scan_5_share_complete_set(
+                state.discovery.market,
+                state.up_book,
+                state.down_book,
+                up_fee,
+                down_fee,
+                observed_at=state.observed_at,
+                policy=CompleteSetScannerPolicy(
+                    target_shares=Decimal("5"),
+                    candidate_cost_max=Decimal("0.85"),
+                    watchlist_cost_max=Decimal("0.90"),
+                    cycle_buffer_bps=Decimal("10"),
+                    max_pair_skew=timedelta(seconds=5),
+                    pricing=policy.pricing,
+                ),
+                paper_canary_enabled=STRUCTURAL_PAPER_CANARY_ENABLED,
+            )
+            self._append_shadow_event(
+                event_id=(
+                    f"{cycle_id}:{state.discovery.market.condition_id}:"
+                    "structural-complete-set-5"
+                ),
+                window_id=self._evidence_window.window_id,
+                event_type="STRUCTURAL_COMPLETE_SET_SCAN",
+                bucket_key=f"{state.bucket.asset.value}-{state.bucket.horizon.value}",
+                payload={
+                    "strategy": StrategyKind.STRUCTURAL_ARBITRAGE.value,
+                    "scanner_version": "P3_0_5_SHARE_COMPLETE_SET_V1",
+                    "label": _PAPER_LABEL,
+                    "paper_canary_enabled": STRUCTURAL_PAPER_CANARY_ENABLED,
+                    "real_order_submission": False,
+                    **thick_scan.as_dict(),
+                },
+                observed_at=state.observed_at,
+            )
+        except Exception as exc:
+            reason = _structural_market_quality_reason(exc)
+            if reason is None:
+                raise
+            self._append_shadow_event(
+                event_id=(
+                    f"{cycle_id}:{state.discovery.market.condition_id}:"
+                    f"structural-complete-set-5:{reason}"
+                ),
+                window_id=self._evidence_window.window_id,
+                event_type="STRUCTURAL_COMPLETE_SET_SCAN",
+                bucket_key=f"{state.bucket.asset.value}-{state.bucket.horizon.value}",
+                payload={
+                    "strategy": StrategyKind.STRUCTURAL_ARBITRAGE.value,
+                    "scanner_version": "P3_0_5_SHARE_COMPLETE_SET_V1",
+                    "label": _PAPER_LABEL,
+                    "status": "ABSTAIN",
+                    "reason": reason,
+                    "stage": "STRUCTURAL_COMPLETE_SET_SCANNER",
+                    "paper_canary_enabled": STRUCTURAL_PAPER_CANARY_ENABLED,
+                    "real_order_submission": False,
+                    "error_type": type(exc).__name__,
+                },
+                observed_at=state.observed_at,
+            )
+            thick_scan = None
         scans_list = []
         for action in (StructuralAction.BUY_MERGE, StructuralAction.SPLIT_SELL):
             try:
@@ -2446,6 +2511,32 @@ class ShadowDaemon:
                 strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
                 reason="SPLIT_SELL_RESEARCH_ONLY",
                 payload={"label": _PAPER_LABEL},
+            )
+            return False
+        if not STRUCTURAL_PAPER_CANARY_ENABLED:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="STRUCTURAL_PAPER_CANARY_DISABLED",
+                payload={
+                    "label": _PAPER_LABEL,
+                    "candidate_status": (
+                        thick_scan.status.value if thick_scan is not None else "ABSTAIN"
+                    ),
+                    "candidate_reason": (
+                        thick_scan.reason.value
+                        if thick_scan is not None
+                        else "SCANNER_DIAGNOSTIC_UNAVAILABLE"
+                    ),
+                    "complete_set_cost_5": (
+                        None
+                        if thick_scan is None or thick_scan.complete_set_cost is None
+                        else str(thick_scan.complete_set_cost)
+                    ),
+                    "paper_canary_enabled": False,
+                    "real_order_submission": False,
+                },
             )
             return False
         self._execute_structural_paper(state, cycle_id=cycle_id, opportunity=executable.opportunity)

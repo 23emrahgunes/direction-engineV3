@@ -14,6 +14,7 @@ APP_MODE: Final[str] = TradingMode.PAPER.value
 LIVE_TRADING_ENABLED: Final[bool] = False
 LIVE_AUTO_ARM: Final[bool] = False
 PAPER_INITIAL_EQUITY_USDC: Final[str] = "40.00"
+STRUCTURAL_PAPER_CANARY_ENABLED: Final[bool] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,3 +27,4 @@ class BootstrapSettings:
     live_trading_enabled: bool = LIVE_TRADING_ENABLED
     live_auto_arm: bool = LIVE_AUTO_ARM
     paper_initial_equity_usdc: str = PAPER_INITIAL_EQUITY_USDC
+    structural_paper_canary_enabled: bool = STRUCTURAL_PAPER_CANARY_ENABLED

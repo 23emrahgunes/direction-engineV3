@@ -14,9 +14,11 @@ from direction_engine_v3.market_data import (
 )
 from direction_engine_v3.pricing import PricingPolicy
 from direction_engine_v3.strategies.structural_arb import (
+    CompleteSetStatus,
     OpportunityLifetimeTracker,
     StructuralAction,
     StructuralPolicy,
+    scan_5_share_complete_set,
     scan_complete_set,
 )
 
@@ -69,13 +71,17 @@ def book(
     bid: str = "0.55",
     ask: str = "0.45",
     quantity: str = "10",
+    asks: tuple[tuple[str, str], ...] | None = None,
     offset_ms: int = 0,
 ) -> PolymarketBook:
     return PolymarketBook(
         condition_id="condition-1",
         token_id=token_id,
         bids=(PolymarketLevel(Decimal(bid), Decimal(quantity)),),
-        asks=(PolymarketLevel(Decimal(ask), Decimal(quantity)),),
+        asks=tuple(
+            PolymarketLevel(Decimal(price), Decimal(size))
+            for price, size in (asks or ((ask, quantity),))
+        ),
         checksum=f"{token_id}-{offset_ms}",
         minimum_order_size=Decimal("5"),
         tick_size=Decimal("0.01"),
@@ -181,6 +187,90 @@ def test_identity_and_pair_skew_fail_closed() -> None:
             action=StructuralAction.BUY_MERGE,
             observed_at=NOW + timedelta(milliseconds=101),
             policy=POLICY,
+        )
+
+
+def test_5_share_complete_set_candidate_uses_full_ladder_vwap() -> None:
+    scan = scan_5_share_complete_set(
+        market(),
+        book("up-token", bid="0.01", asks=(("0.30", "2"), ("0.40", "3"))),
+        book("down-token", bid="0.01", asks=(("0.30", "5"),)),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+
+    assert scan.status is CompleteSetStatus.CANDIDATE
+    assert scan.reason == "THICK_COMPLETE_SET_EDGE"
+    assert scan.target_shares == Decimal("5")
+    assert scan.up.used_levels == 2
+    assert scan.up.vwap == Decimal("0.36")
+    assert scan.complete_set_cost is not None
+    assert scan.complete_set_cost <= Decimal("0.85")
+    assert scan.real_order_submission is False
+
+
+def test_5_share_complete_set_best_ask_is_not_enough_for_candidate() -> None:
+    scan = scan_5_share_complete_set(
+        market(),
+        book("up-token", bid="0.01", asks=(("0.10", "1"), ("0.80", "4"))),
+        book("down-token", bid="0.01", asks=(("0.10", "1"), ("0.80", "4"))),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+
+    assert scan.status is CompleteSetStatus.ABSTAIN
+    assert scan.reason == "LADDER_GAP_TOO_WIDE"
+    assert scan.complete_set_cost is not None
+    assert scan.complete_set_cost > Decimal("0.90")
+
+
+def test_5_share_complete_set_watchlist_and_one_leg_risk() -> None:
+    watch = scan_5_share_complete_set(
+        market(),
+        book("up-token", bid="0.01", asks=(("0.41", "5"),)),
+        book("down-token", bid="0.01", asks=(("0.41", "5"),)),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert watch.status is CompleteSetStatus.WATCHLIST
+    assert watch.reason == "WATCHLIST_COMPLETE_SET_EDGE"
+
+    one_leg = scan_5_share_complete_set(
+        market(),
+        book("up-token", bid="0.01", asks=(("0.30", "5"),)),
+        book("down-token", bid="0.01", asks=(("0.30", "2"),)),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert one_leg.status is CompleteSetStatus.ABSTAIN
+    assert one_leg.reason == "ONE_LEG_RISK_TOO_HIGH"
+    assert one_leg.thin_leg_first == "DOWN"
+
+
+def test_5_share_complete_set_reports_ladder_gap_and_fail_closed_identity() -> None:
+    gap = scan_5_share_complete_set(
+        market(),
+        book("up-token", bid="0.01", asks=(("0.05", "1"), ("0.40", "4"))),
+        book("down-token", bid="0.01", asks=(("0.05", "5"),)),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert gap.status is CompleteSetStatus.ABSTAIN
+    assert gap.reason == "LADDER_GAP_TOO_WIDE"
+
+    with pytest.raises(ValueError, match="UP book token"):
+        scan_5_share_complete_set(
+            market(),
+                book("wrong-token", bid="0.01"),
+                book("down-token", bid="0.01"),
+            fee(),
+            fee(),
+            observed_at=NOW + timedelta(milliseconds=50),
         )
 
 

@@ -48,7 +48,7 @@ def test_structural_pair_skew_abstains_without_killing_cycle(tmp_path: Path) -> 
     result = daemon._evaluate_cycle("cycle", NOW, (first, second))
 
     assert result.markets_discovered == 2
-    assert result.paper_trades == 1
+    assert result.paper_trades == 0
     abstains = paper.abstains(strategy="STRUCTURAL_ARBITRAGE", limit=20)
     assert any(item.reason == "PAIRED_BOOK_SOURCE_SKEW" for item in abstains)
     structural_events = shadow.latest_events(event_type="STRUCTURAL_EVALUATION", limit=20)
@@ -59,27 +59,22 @@ def test_structural_pair_skew_abstains_without_killing_cycle(tmp_path: Path) -> 
     )
 
 
-def test_structural_paper_snapshot_persists_window_and_leg_metadata(
+def test_structural_paper_canary_is_disabled_by_default_and_scanner_persists(
     tmp_path: Path,
 ) -> None:
-    daemon, paper, _shadow = _daemon(tmp_path)
+    daemon, paper, shadow = _daemon(tmp_path)
     daemon._clock = _StaticClock()
 
     accepted = daemon._evaluate_structural(_state(), cycle_id="cycle")
 
-    assert accepted is True
-    trade = paper.trades(strategy="STRUCTURAL_ARBITRAGE", limit=1)[0]
-    assert trade.payload["asset"] == "BTC"
-    assert trade.payload["horizon"] == "5m"
-    assert trade.payload["condition_id"] == "condition-1"
-    assert trade.payload["market_id"] == "market-1"
-    assert trade.payload["window_start"] == NOW.isoformat()
-    assert trade.payload["window_end"] == (NOW + timedelta(minutes=5)).isoformat()
-    assert trade.payload["cost_basis_usdc"] == trade.payload["stake"]
-    assert trade.payload["up_token_id"] == "up-token"
-    assert trade.payload["down_token_id"] == "down-token"
-    assert trade.payload["up_shares"] == "5"
-    assert trade.payload["down_shares"] == "5"
+    assert accepted is False
+    assert paper.trades(strategy="STRUCTURAL_ARBITRAGE", limit=1) == ()
+    abstain = paper.abstains(strategy="STRUCTURAL_ARBITRAGE", limit=1)[0]
+    assert abstain.reason == "STRUCTURAL_PAPER_CANARY_DISABLED"
+    scans = shadow.latest_events(event_type="STRUCTURAL_COMPLETE_SET_SCAN", limit=1)
+    assert scans[0]["payload"]["status"] == "CANDIDATE"
+    assert scans[0]["payload"]["complete_set_cost_5"] is not None
+    assert scans[0]["payload"]["real_order_submission"] is False
 
 
 def test_structural_stale_book_abstains_and_next_daemon_cycle_runs(tmp_path: Path) -> None:

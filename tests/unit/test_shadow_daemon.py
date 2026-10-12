@@ -184,13 +184,16 @@ def test_shadow_daemon_records_evaluations_and_blocks_unpromoted_directional_pap
     assert first.book_observations == 2
     assert first.strategy_evaluations >= 3
     assert first.abstain_records >= 11
-    assert first.paper_trades == 1
-    assert second.paper_trades == 1
+    assert first.paper_trades == 0
+    assert second.paper_trades == 0
     trades = paper.trades()
     abstains = paper.abstains()
-    assert len(trades) == 1
-    assert not any(item.strategy == "DIRECTIONAL_EDGE" for item in trades)
+    assert trades == ()
     assert any(item.reason == "MODEL_NOT_PROMOTED" for item in abstains)
+    assert any(item.reason == "STRUCTURAL_PAPER_CANARY_DISABLED" for item in abstains)
+    structural_scans = shadow.latest_events(event_type="STRUCTURAL_COMPLETE_SET_SCAN", limit=5)
+    assert structural_scans
+    assert structural_scans[0]["payload"]["real_order_submission"] is False
     directional_event = next(
         item
         for item in shadow.events_since(
@@ -205,7 +208,7 @@ def test_shadow_daemon_records_evaluations_and_blocks_unpromoted_directional_pap
     assert directional_event["payload"]["execution_permission"] == "NONE"
     assert directional_event["payload"]["governance_rejection_reason"] == "MODEL_NOT_PROMOTED"
     assert directional_event["payload"]["real_order_submission"] is False
-    assert paper.summary()["open_positions"] == 1
+    assert paper.summary()["open_positions"] == 0
     assert shadow.event_counts()["REAL_SHADOW_CYCLE"] == 1
 
 
@@ -297,16 +300,16 @@ def test_negative_paper_capital_abstains_without_crashing_and_keeps_settlement_s
 
     assert probe.calls == 1
     assert result.markets_discovered == 1
-    capital_abstain = next(
-        item for item in paper.abstains() if item.reason == "PAPER_CAPITAL_DEFICIT"
+    assert any(
+        item.reason == "STRUCTURAL_PAPER_CANARY_DISABLED"
+        and item.strategy == "STRUCTURAL_ARBITRAGE"
+        for item in paper.abstains()
     )
-    assert capital_abstain.payload["raw_available_capital"] == "-1160.00"
-    assert capital_abstain.payload["spendable_capital"] == "0"
     directional_trades = paper.trades(strategy="DIRECTIONAL_EDGE", limit=100)
     assert len(directional_trades) == 1
     structural_trades = paper.trades(strategy="STRUCTURAL_ARBITRAGE", limit=100)
     assert structural_trades == ()
-    assert any(
+    assert not any(
         item.reason == "PAPER_CAPITAL_DEFICIT" and item.strategy == "STRUCTURAL_ARBITRAGE"
         for item in paper.abstains()
     )
