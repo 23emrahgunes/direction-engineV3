@@ -53,6 +53,9 @@ SOL5M_PROSPECTIVE_SAMPLE_MAX_LIMIT = 100
 STRUCTURAL_COMPLETE_SET_DEFAULT_LIMIT = 25
 STRUCTURAL_COMPLETE_SET_MAX_LIMIT = 100
 STRUCTURAL_COMPLETE_SET_EVENT_LIMIT = 500
+STRUCTURAL_MAKER_SHADOW_DEFAULT_LIMIT = 25
+STRUCTURAL_MAKER_SHADOW_MAX_LIMIT = 100
+STRUCTURAL_MAKER_SHADOW_EVENT_LIMIT = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,6 +562,75 @@ def build_structural_complete_set_opportunities(
         "hard_max_limit": STRUCTURAL_COMPLETE_SET_MAX_LIMIT,
         "policy": _structural_complete_set_policy_payload(),
         "summary": _structural_complete_set_summary(tuple(payloads)),
+        "opportunities": ordered_opportunities[:bounded_limit],
+        "recent_scans": payloads[:bounded_limit],
+    }
+
+
+def build_structural_maker_shadow_opportunities(
+    *, limit: str | None = None
+) -> dict[str, object]:
+    """Return bounded read-only P4.0 maker/inventory shadow simulator evidence."""
+
+    bounded_limit = _safe_limit(
+        limit,
+        default=STRUCTURAL_MAKER_SHADOW_DEFAULT_LIMIT,
+        maximum=STRUCTURAL_MAKER_SHADOW_MAX_LIMIT,
+    )
+    data_dir = runtime_data_dir()
+    shadow = SQLiteShadowRepository(data_dir / "shadow_evidence.sqlite3", read_only=True)
+    try:
+        events = shadow.latest_events(
+            event_type="STRUCTURAL_MAKER_SHADOW_SIM",
+            limit=STRUCTURAL_MAKER_SHADOW_EVENT_LIMIT,
+        )
+    except ShadowStorageUnavailable as exc:
+        return {
+            "status": "STRUCTURAL_MAKER_SHADOW_NOT_INITIALIZED",
+            "version": "P4_0_MAKER_SHADOW_SIM_V1",
+            "label": "PAPER / SHADOW — NO REAL ORDER",
+            "reason": str(exc),
+            "real_order_submission": False,
+            "paper_canary_enabled": False,
+            "bounded": True,
+            "limit": bounded_limit,
+            "hard_max_limit": STRUCTURAL_MAKER_SHADOW_MAX_LIMIT,
+            "policy": _structural_maker_shadow_policy_payload(),
+            "summary": _structural_maker_shadow_summary(()),
+            "opportunities": [],
+            "recent_scans": [],
+        }
+    payloads = [
+        _structural_maker_shadow_payload(event)
+        for event in events
+        if isinstance(event.get("payload"), dict)
+    ]
+    ordered_opportunities = [
+        payload
+        for payload in payloads
+        if payload.get("status") in {"MAKER_SHADOW_CANDIDATE", "WATCHLIST"}
+    ]
+    ordered_opportunities.sort(
+        key=lambda payload: (
+            _negative_decimal_sort_key(payload.get("expected_maker_edge")),
+            _decimal_sort_key(payload.get("max_simulated_one_leg_loss")),
+            str(payload.get("observed_at", "")),
+        )
+    )
+    return {
+        "status": "STRUCTURAL_MAKER_SHADOW_READY",
+        "version": "P4_0_MAKER_SHADOW_SIM_V1",
+        "label": "PAPER / SHADOW — NO REAL ORDER",
+        "real_order_submission": False,
+        "paper_canary_enabled": False,
+        "training_started": False,
+        "model_promotion_changed": False,
+        "paper_execution_permission_changed": False,
+        "bounded": True,
+        "limit": bounded_limit,
+        "hard_max_limit": STRUCTURAL_MAKER_SHADOW_MAX_LIMIT,
+        "policy": _structural_maker_shadow_policy_payload(),
+        "summary": _structural_maker_shadow_summary(tuple(payloads)),
         "opportunities": ordered_opportunities[:bounded_limit],
         "recent_scans": payloads[:bounded_limit],
     }
@@ -1523,11 +1595,89 @@ def _structural_complete_set_summary(
     }
 
 
+def _structural_maker_shadow_policy_payload() -> dict[str, object]:
+    return {
+        "target_shares": "5",
+        "quote_mode": "PASSIVE_MAKER_BID_SHADOW_ONLY",
+        "candidate_edge_min": "0.05",
+        "watchlist_edge_min": "0.01",
+        "max_ahead_depth": "50",
+        "max_simulated_one_leg_loss": "0.25",
+        "unwind_horizon_seconds": 5,
+        "paper_canary_default_enabled": False,
+        "paper_canary_requires_separate_p4_1_approval": True,
+    }
+
+
+def _structural_maker_shadow_payload(event: dict[str, object]) -> dict[str, object]:
+    payload = cast(dict[str, object], event["payload"])
+    row = dict(payload)
+    row["event_id"] = event.get("event_id")
+    row["bucket_key"] = event.get("bucket_key")
+    row["observed_at"] = row.get("observed_at") or event.get("observed_at")
+    row.setdefault("real_order_submission", False)
+    row.setdefault("paper_canary_enabled", False)
+    row.setdefault("canary_eligible", False)
+    return row
+
+
+def _structural_maker_shadow_summary(
+    payloads: Sequence[dict[str, object]],
+) -> dict[str, object]:
+    status_counts: dict[str, int] = {}
+    reason_counts: dict[str, int] = {}
+    edges: list[Decimal] = []
+    losses: list[Decimal] = []
+    one_leg_risk_count = 0
+    latest: str | None = None
+    for payload in payloads:
+        status = str(payload.get("status", "UNKNOWN"))
+        reason = str(payload.get("reason", "UNKNOWN"))
+        status_counts[status] = status_counts.get(status, 0) + 1
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        if status in {"MAKER_SHADOW_CANDIDATE", "WATCHLIST"}:
+            _append_decimal(edges, payload.get("expected_maker_edge"))
+        _append_decimal(losses, payload.get("max_simulated_one_leg_loss"))
+        if reason in {"ONE_LEG_RISK_TOO_HIGH", "UNWIND_NOT_FEASIBLE"}:
+            one_leg_risk_count += 1
+        observed_at = payload.get("observed_at")
+        if isinstance(observed_at, str) and (latest is None or observed_at > latest):
+            latest = observed_at
+    candidate_count = status_counts.get("MAKER_SHADOW_CANDIDATE", 0)
+    return {
+        "total_simulated_quotes": len(payloads),
+        "candidate_count": candidate_count,
+        "watchlist_count": status_counts.get("WATCHLIST", 0),
+        "abstain_count": status_counts.get("ABSTAIN", 0),
+        "status_counts": status_counts,
+        "reason_counts": reason_counts,
+        "best_expected_maker_edge": str(max(edges)) if edges else None,
+        "worst_one_leg_loss_estimate": str(max(losses)) if losses else None,
+        "one_leg_risk_count": one_leg_risk_count,
+        "latest_observed_at": latest,
+        "paper_canary_justified": bool(candidate_count),
+        "marker": (
+            "P4_0_MAKER_SHADOW_CANARY_JUSTIFIED"
+            if candidate_count
+            else "P4_0_MAKER_SHADOW_NO_CANARY_JUSTIFICATION"
+        ),
+    }
+
+
 def _decimal_sort_key(raw: object) -> Decimal:
     if raw is None:
         return Decimal("Infinity")
     try:
         return Decimal(str(raw))
+    except Exception:
+        return Decimal("Infinity")
+
+
+def _negative_decimal_sort_key(raw: object) -> Decimal:
+    if raw is None:
+        return Decimal("Infinity")
+    try:
+        return -Decimal(str(raw))
     except Exception:
         return Decimal("Infinity")
 

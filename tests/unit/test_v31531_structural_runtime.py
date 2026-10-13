@@ -75,6 +75,9 @@ def test_structural_paper_canary_is_disabled_by_default_and_scanner_persists(
     assert scans[0]["payload"]["status"] == "CANDIDATE"
     assert scans[0]["payload"]["complete_set_cost_5"] is not None
     assert scans[0]["payload"]["real_order_submission"] is False
+    maker_shadow = shadow.latest_events(event_type="STRUCTURAL_MAKER_SHADOW_SIM", limit=1)
+    assert maker_shadow[0]["payload"]["status"] == "MAKER_SHADOW_CANDIDATE"
+    assert maker_shadow[0]["payload"]["real_order_submission"] is False
 
 
 def test_structural_stale_book_abstains_and_next_daemon_cycle_runs(tmp_path: Path) -> None:

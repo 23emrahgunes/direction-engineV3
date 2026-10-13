@@ -194,6 +194,9 @@ def test_shadow_daemon_records_evaluations_and_blocks_unpromoted_directional_pap
     structural_scans = shadow.latest_events(event_type="STRUCTURAL_COMPLETE_SET_SCAN", limit=5)
     assert structural_scans
     assert structural_scans[0]["payload"]["real_order_submission"] is False
+    maker_shadow = shadow.latest_events(event_type="STRUCTURAL_MAKER_SHADOW_SIM", limit=5)
+    assert maker_shadow
+    assert maker_shadow[0]["payload"]["real_order_submission"] is False
     directional_event = next(
         item
         for item in shadow.events_since(

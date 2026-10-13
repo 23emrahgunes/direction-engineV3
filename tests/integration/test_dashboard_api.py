@@ -53,6 +53,7 @@ def test_dashboard_app_exposes_only_get_read_only_routes() -> None:
         ("GET", "/api/directional/corpus/label-health"),
         ("GET", "/api/directional/sol5m/prospective-evidence"),
         ("GET", "/api/structural/complete-set/opportunities"),
+        ("GET", "/api/structural/maker-shadow/opportunities"),
         ("GET", "/api/model/governance"),
         ("GET", "/api/feature/integrity"),
     }
@@ -126,6 +127,8 @@ async def _assert_dashboard_root_serves_existing_read_only_html() -> None:
     assert "/api/feature/integrity" in body
     assert "Load 5-share scanner" in body
     assert "/api/structural/complete-set/opportunities?limit=25" in body
+    assert "Load maker shadow" in body
+    assert "/api/structural/maker-shadow/opportunities?limit=25" in body
     assert "Raw JSON" in body
     assert "<pre id=\"overview\"" not in body
     assert "Loading..." not in body
@@ -154,6 +157,7 @@ async def _assert_dashboard_root_serves_existing_read_only_html() -> None:
     assert "/api/model/governance" in body
     assert "/api/directional/corpus/readiness" in body
     assert "/api/structural/complete-set/opportunities?limit=25" in body
+    assert "/api/structural/maker-shadow/opportunities?limit=25" in body
     assert "/api/shadow/status" in body
     assert "/api/dashboard" in body
 
@@ -249,6 +253,62 @@ async def _assert_structural_complete_set_endpoint_is_bounded_read_only() -> Non
     assert payload["paper_canary_enabled"] is False
     assert payload["summary"]["candidate_count"] == 1
     assert payload["summary"]["best_complete_set_cost"] == "0.84"
+    assert payload["opportunities"][0]["condition_id"] == "condition-sol"
+
+
+def test_structural_maker_shadow_endpoint_is_bounded_read_only(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("RUNTIME_DATA_DIR", str(tmp_path))
+    repository = SQLiteShadowRepository(tmp_path / "shadow_evidence.sqlite3")
+    repository.initialize()
+    repository.append_event(
+        event_id="maker-shadow",
+        window_id="window",
+        event_type="STRUCTURAL_MAKER_SHADOW_SIM",
+        bucket_key="SOL-5m",
+        payload={
+            "strategy": "STRUCTURAL_ARBITRAGE",
+            "scanner_version": "P4_0_MAKER_SHADOW_SIM_V1",
+            "status": "MAKER_SHADOW_CANDIDATE",
+            "reason": "MAKER_SHADOW_EDGE_READY",
+            "asset": "SOL",
+            "horizon": "5m",
+            "condition_id": "condition-sol",
+            "market_id": "market-sol",
+            "target_shares": "5",
+            "expected_maker_edge": "0.08",
+            "complete_set_quote_cost": "0.92",
+            "max_simulated_one_leg_loss": "0.03",
+            "canary_eligible": True,
+            "up_quote": {"quote_price": "0.46"},
+            "down_quote": {"quote_price": "0.46"},
+            "paper_canary_enabled": False,
+            "real_order_submission": False,
+        },
+        observed_at=datetime(2026, 9, 15, 12, 30, tzinfo=UTC),
+    )
+
+    asyncio.run(_assert_structural_maker_shadow_endpoint_is_bounded_read_only())
+
+
+async def _assert_structural_maker_shadow_endpoint_is_bounded_read_only() -> None:
+    app = create_app()
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        response = await client.get("/api/structural/maker-shadow/opportunities?limit=999")
+        payload = await response.json()
+    finally:
+        await client.close()
+
+    assert response.status == 200
+    assert payload["status"] == "STRUCTURAL_MAKER_SHADOW_READY"
+    assert payload["bounded"] is True
+    assert payload["limit"] == 100
+    assert payload["real_order_submission"] is False
+    assert payload["paper_canary_enabled"] is False
+    assert payload["summary"]["candidate_count"] == 1
+    assert payload["summary"]["best_expected_maker_edge"] == "0.08"
+    assert payload["summary"]["marker"] == "P4_0_MAKER_SHADOW_CANARY_JUSTIFIED"
     assert payload["opportunities"][0]["condition_id"] == "condition-sol"
 
 

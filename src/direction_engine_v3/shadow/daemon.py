@@ -32,6 +32,7 @@ from direction_engine_v3.config import (
     LIVE_AUTO_ARM,
     LIVE_TRADING_ENABLED,
     PAPER_INITIAL_EQUITY_USDC,
+    STRUCTURAL_MAKER_PAPER_CANARY_ENABLED,
     STRUCTURAL_PAPER_CANARY_ENABLED,
 )
 from direction_engine_v3.domain import (
@@ -148,11 +149,13 @@ from direction_engine_v3.strategies.directional import (
 )
 from direction_engine_v3.strategies.structural_arb import (
     CompleteSetScannerPolicy,
+    MakerShadowPolicy,
     StructuralAction,
     StructuralOpportunity,
     StructuralPolicy,
     scan_5_share_complete_set,
     scan_complete_set,
+    simulate_maker_shadow,
 )
 
 _EVENT_URL = "https://gamma-api.polymarket.com/events/slug/{slug}"
@@ -2411,6 +2414,42 @@ class ShadowDaemon:
                 },
                 observed_at=state.observed_at,
             )
+            maker_shadow = simulate_maker_shadow(
+                state.discovery.market,
+                state.up_book,
+                state.down_book,
+                up_fee,
+                down_fee,
+                observed_at=state.observed_at,
+                policy=MakerShadowPolicy(
+                    target_shares=Decimal("5"),
+                    candidate_edge_min=Decimal("0.05"),
+                    watchlist_edge_min=Decimal("0.01"),
+                    max_ahead_depth=Decimal("50"),
+                    max_one_leg_loss=Decimal("0.25"),
+                    unwind_horizon=timedelta(seconds=5),
+                    pricing=policy.pricing,
+                ),
+                paper_canary_enabled=STRUCTURAL_MAKER_PAPER_CANARY_ENABLED,
+            )
+            self._append_shadow_event(
+                event_id=(
+                    f"{cycle_id}:{state.discovery.market.condition_id}:"
+                    "structural-maker-shadow"
+                ),
+                window_id=self._evidence_window.window_id,
+                event_type="STRUCTURAL_MAKER_SHADOW_SIM",
+                bucket_key=f"{state.bucket.asset.value}-{state.bucket.horizon.value}",
+                payload={
+                    "strategy": StrategyKind.STRUCTURAL_ARBITRAGE.value,
+                    "scanner_version": "P4_0_MAKER_SHADOW_SIM_V1",
+                    "label": _PAPER_LABEL,
+                    "paper_canary_enabled": STRUCTURAL_MAKER_PAPER_CANARY_ENABLED,
+                    "real_order_submission": False,
+                    **maker_shadow.as_dict(),
+                },
+                observed_at=state.observed_at,
+            )
         except Exception as exc:
             reason = _structural_market_quality_reason(exc)
             if reason is None:
@@ -2431,6 +2470,27 @@ class ShadowDaemon:
                     "reason": reason,
                     "stage": "STRUCTURAL_COMPLETE_SET_SCANNER",
                     "paper_canary_enabled": STRUCTURAL_PAPER_CANARY_ENABLED,
+                    "real_order_submission": False,
+                    "error_type": type(exc).__name__,
+                },
+                observed_at=state.observed_at,
+            )
+            self._append_shadow_event(
+                event_id=(
+                    f"{cycle_id}:{state.discovery.market.condition_id}:"
+                    f"structural-maker-shadow:{reason}"
+                ),
+                window_id=self._evidence_window.window_id,
+                event_type="STRUCTURAL_MAKER_SHADOW_SIM",
+                bucket_key=f"{state.bucket.asset.value}-{state.bucket.horizon.value}",
+                payload={
+                    "strategy": StrategyKind.STRUCTURAL_ARBITRAGE.value,
+                    "scanner_version": "P4_0_MAKER_SHADOW_SIM_V1",
+                    "label": _PAPER_LABEL,
+                    "status": "ABSTAIN",
+                    "reason": reason,
+                    "stage": "STRUCTURAL_MAKER_SHADOW_SIM",
+                    "paper_canary_enabled": STRUCTURAL_MAKER_PAPER_CANARY_ENABLED,
                     "real_order_submission": False,
                     "error_type": type(exc).__name__,
                 },

@@ -15,6 +15,7 @@ LIVE_TRADING_ENABLED: Final[bool] = False
 LIVE_AUTO_ARM: Final[bool] = False
 PAPER_INITIAL_EQUITY_USDC: Final[str] = "40.00"
 STRUCTURAL_PAPER_CANARY_ENABLED: Final[bool] = False
+STRUCTURAL_MAKER_PAPER_CANARY_ENABLED: Final[bool] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,3 +29,4 @@ class BootstrapSettings:
     live_auto_arm: bool = LIVE_AUTO_ARM
     paper_initial_equity_usdc: str = PAPER_INITIAL_EQUITY_USDC
     structural_paper_canary_enabled: bool = STRUCTURAL_PAPER_CANARY_ENABLED
+    structural_maker_paper_canary_enabled: bool = STRUCTURAL_MAKER_PAPER_CANARY_ENABLED

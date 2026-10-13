@@ -15,11 +15,14 @@ from direction_engine_v3.market_data import (
 from direction_engine_v3.pricing import PricingPolicy
 from direction_engine_v3.strategies.structural_arb import (
     CompleteSetStatus,
+    MakerShadowReason,
+    MakerShadowStatus,
     OpportunityLifetimeTracker,
     StructuralAction,
     StructuralPolicy,
     scan_5_share_complete_set,
     scan_complete_set,
+    simulate_maker_shadow,
 )
 
 NOW = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
@@ -272,6 +275,87 @@ def test_5_share_complete_set_reports_ladder_gap_and_fail_closed_identity() -> N
             fee(),
             observed_at=NOW + timedelta(milliseconds=50),
         )
+
+
+def test_maker_shadow_candidate_uses_passive_quotes_and_one_leg_risk() -> None:
+    result = simulate_maker_shadow(
+        market(),
+        book("up-token", bid="0.39", ask="0.45", quantity="10"),
+        book("down-token", bid="0.39", ask="0.45", quantity="10"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+
+    assert result.status is MakerShadowStatus.MAKER_SHADOW_CANDIDATE
+    assert result.reason is MakerShadowReason.MAKER_SHADOW_EDGE_READY
+    assert result.up_quote.quote_price == Decimal("0.40")
+    assert result.down_quote.quote_price == Decimal("0.40")
+    assert result.expected_maker_edge == Decimal("0.20")
+    assert result.canary_eligible is True
+    assert result.real_order_submission is False
+    assert result.up_fill_risk is not None
+    assert result.up_fill_risk.hedge_feasible is True
+
+
+def test_maker_shadow_spread_stale_identity_and_queue_fail_closed() -> None:
+    narrow = simulate_maker_shadow(
+        market(),
+        book("up-token", bid="0.44", ask="0.45"),
+        book("down-token", bid="0.39", ask="0.45"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert narrow.status is MakerShadowStatus.ABSTAIN
+    assert narrow.reason is MakerShadowReason.SPREAD_TOO_NARROW
+
+    stale = simulate_maker_shadow(
+        market(),
+        book("up-token", bid="0.39", ask="0.45"),
+        book("down-token", bid="0.39", ask="0.45"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(seconds=31),
+    )
+    assert stale.status is MakerShadowStatus.ABSTAIN
+    assert stale.reason is MakerShadowReason.BOOK_STALE
+
+    wrong = simulate_maker_shadow(
+        market(),
+        book("wrong-token", bid="0.39", ask="0.45"),
+        book("down-token", bid="0.39", ask="0.45"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert wrong.reason is MakerShadowReason.TOKEN_MAPPING_INVALID
+
+    thick = simulate_maker_shadow(
+        market(),
+        book("up-token", bid="0.39", ask="0.45", quantity="100"),
+        book("down-token", bid="0.39", ask="0.45", quantity="100"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+    assert thick.status is MakerShadowStatus.ABSTAIN
+    assert thick.reason is MakerShadowReason.QUEUE_DEPTH_TOO_THICK
+
+
+def test_maker_shadow_one_leg_unwind_failures_block_canary() -> None:
+    no_unwind = simulate_maker_shadow(
+        market(),
+        book("up-token", bid="0.39", ask="0.45", quantity="0.5"),
+        book("down-token", bid="0.39", ask="0.45", quantity="0.5"),
+        fee(),
+        fee(),
+        observed_at=NOW + timedelta(milliseconds=50),
+    )
+
+    assert no_unwind.status is MakerShadowStatus.ABSTAIN
+    assert no_unwind.reason is MakerShadowReason.UNWIND_NOT_FEASIBLE
+    assert no_unwind.canary_eligible is False
 
 
 def test_opportunity_lifetime_tracks_first_last_peak_and_close() -> None:

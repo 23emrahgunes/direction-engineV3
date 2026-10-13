@@ -4,6 +4,16 @@ from direction_engine_v3.strategies.structural_arb.lifetime import (
     OpportunityLifetimeTracker,
     OpportunityWindow,
 )
+from direction_engine_v3.strategies.structural_arb.maker_shadow import (
+    FillLikelihoodBand,
+    MakerQuoteDiagnostics,
+    MakerShadowPolicy,
+    MakerShadowReason,
+    MakerShadowResult,
+    MakerShadowStatus,
+    OneLegRiskDiagnostics,
+    simulate_maker_shadow,
+)
 from direction_engine_v3.strategies.structural_arb.scanner import (
     CompleteSetReason,
     CompleteSetScannerPolicy,
@@ -24,6 +34,13 @@ __all__ = [
     "CompleteSetScannerResult",
     "CompleteSetSideDiagnostics",
     "CompleteSetStatus",
+    "FillLikelihoodBand",
+    "MakerQuoteDiagnostics",
+    "MakerShadowPolicy",
+    "MakerShadowReason",
+    "MakerShadowResult",
+    "MakerShadowStatus",
+    "OneLegRiskDiagnostics",
     "OpportunityLifetimeTracker",
     "OpportunityWindow",
     "StructuralAction",
@@ -32,4 +49,5 @@ __all__ = [
     "StructuralScan",
     "scan_5_share_complete_set",
     "scan_complete_set",
+    "simulate_maker_shadow",
 ]
