@@ -1,5 +1,13 @@
 """Model and strategy evaluation."""
 
+from direction_engine_v3.evaluation.five_minute_burn_in import (
+    FIVE_MIN_BURN_IN_SCHEMA_VERSION,
+    FiveMinBurnInAssetReport,
+    FiveMinBurnInPolicy,
+    FiveMinBurnInReport,
+    render_5m_burn_in_markdown,
+    run_5m_burn_in_audit,
+)
 from direction_engine_v3.evaluation.five_minute_trainer import (
     FIVE_MIN_ARTIFACT_SCHEMA_VERSION,
     FiveMinCondition,
@@ -45,9 +53,13 @@ from direction_engine_v3.evaluation.walk_forward import (
 
 __all__ = [
     "FIVE_MIN_ARTIFACT_SCHEMA_VERSION",
+    "FIVE_MIN_BURN_IN_SCHEMA_VERSION",
     "P2_3R_SOL5M_DEFAULT_ARTIFACT_PATH",
     "EvaluationMetrics",
     "EvaluationObservation",
+    "FiveMinBurnInAssetReport",
+    "FiveMinBurnInPolicy",
+    "FiveMinBurnInReport",
     "FiveMinCondition",
     "FiveMinDataset",
     "FiveMinExample",
@@ -71,7 +83,9 @@ __all__ = [
     "materialize_sol5m_frozen_challenger",
     "promotion_reasons",
     "render_5m_benchmark_markdown",
+    "render_5m_burn_in_markdown",
     "render_markdown_report",
+    "run_5m_burn_in_audit",
     "run_5m_training_pipeline",
     "run_sol5m_go_no_go",
     "run_sol5m_prospective_evaluation",
