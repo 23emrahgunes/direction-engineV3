@@ -710,12 +710,18 @@ def _read_corpus_5m_stats(corpus_path: Path) -> dict[str, dict[str, object]]:
             if isinstance(outcome.get("outcome_up"), bool):
                 labeled.add(cid)
             val = payload.get("valuation_pricing")
-            if (
-                isinstance(val, dict)
-                and val.get("up_all_in_cost") is not None
-                and val.get("down_all_in_cost") is not None
-            ):
-                both_priced += 1
+            if isinstance(val, dict):
+                up_ff = _opt_float(val.get("up_fill_fraction"))
+                down_ff = _opt_float(val.get("down_fill_fraction"))
+                full_fill = (up_ff is None or up_ff >= 1.0 - 1e-9) and (
+                    down_ff is None or down_ff >= 1.0 - 1e-9
+                )
+                if (
+                    full_fill
+                    and val.get("up_all_in_cost") is not None
+                    and val.get("down_all_in_cost") is not None
+                ):
+                    both_priced += 1
         out[asset.value] = {
             "v2_row_count": len(arows),
             "unique_conditions": len(conds),

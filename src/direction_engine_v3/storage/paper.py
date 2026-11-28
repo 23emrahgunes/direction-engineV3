@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -237,6 +237,7 @@ class SQLitePaperRepository:
                 """
             )
             _migrate_paper_trade_settlements(connection)
+            _migrate_paper_trade_snapshots(connection)
 
     def save_run_metadata_once(
         self,
@@ -395,6 +396,9 @@ class SQLitePaperRepository:
         status: str,
         payload: Mapping[str, object],
         observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
     ) -> PaperTradeSnapshot:
         require_text("trade_id", trade_id)
         require_text("decision_id", decision_id)
@@ -405,16 +409,33 @@ class SQLitePaperRepository:
         require_text("side", side)
         require_text("status", status)
         require_utc("observed_at", observed_at)
+        for ts_name, ts_val in (
+            ("decision_at", decision_at),
+            ("submitted_at", submitted_at),
+            ("filled_at", filled_at),
+        ):
+            if ts_val is not None:
+                require_utc(ts_name, ts_val)
         label = "PAPER / SHADOW — NO REAL ORDER"
         encoded_payload = dict(payload)
         if (paper_run_id := self.paper_run_id()) is not None:
             encoded_payload.setdefault("paper_run_id", paper_run_id)
+        if decision_at is not None:
+            encoded_payload.setdefault("decision_at", decision_at.isoformat())
+        if submitted_at is not None:
+            encoded_payload.setdefault("submitted_at", submitted_at.isoformat())
+        if filled_at is not None:
+            encoded_payload.setdefault("filled_at", filled_at.isoformat())
         encoded = json.dumps(_jsonable(encoded_payload), sort_keys=True, separators=(",", ":"))
         with sqlite3.connect(self._path) as connection:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO paper_trade_snapshots
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                INSERT OR IGNORE INTO paper_trade_snapshots (
+                    trade_id,decision_id,strategy,asset,horizon,condition_id,
+                    side,status,label,payload_json,observed_at,
+                    decision_at,submitted_at,filled_at
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     trade_id,
@@ -428,12 +449,122 @@ class SQLitePaperRepository:
                     label,
                     encoded,
                     observed_at.isoformat(),
+                    decision_at.isoformat() if decision_at is not None else None,
+                    submitted_at.isoformat() if submitted_at is not None else None,
+                    filled_at.isoformat() if filled_at is not None else None,
                 ),
             )
         stored = self.trade_by_id(trade_id)
         if stored is None:
             raise RuntimeError("paper trade snapshot was not durably recorded")
         return stored
+
+    def save_execution_and_trade_snapshot_once(
+        self,
+        *,
+        idempotency_key: str,
+        plan_id: str,
+        execution_payload: Mapping[str, object],
+        recorded_at: datetime,
+        trade_id: str,
+        decision_id: str,
+        strategy: str,
+        asset: str,
+        horizon: str,
+        condition_id: str,
+        side: str,
+        status: str,
+        trade_payload: Mapping[str, object],
+        observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
+    ) -> tuple[StoredExecution, PaperTradeSnapshot]:
+        """Atomically persist paper_executions, audit_events, and paper_trade_snapshots."""
+
+        require_text("idempotency_key", idempotency_key)
+        require_text("plan_id", plan_id)
+        require_utc("recorded_at", recorded_at)
+        require_text("trade_id", trade_id)
+        require_text("decision_id", decision_id)
+        require_text("strategy", strategy)
+        require_text("asset", asset)
+        require_text("horizon", horizon)
+        require_text("condition_id", condition_id)
+        require_text("side", side)
+        require_text("status", status)
+        require_utc("observed_at", observed_at)
+        for ts_name, ts_val in (
+            ("decision_at", decision_at),
+            ("submitted_at", submitted_at),
+            ("filled_at", filled_at),
+        ):
+            if ts_val is not None:
+                require_utc(ts_name, ts_val)
+
+        label = "PAPER / SHADOW — NO REAL ORDER"
+        paper_run_id = self.paper_run_id()
+        exec_dict = dict(execution_payload)
+        trade_dict = dict(trade_payload)
+        if paper_run_id is not None:
+            exec_dict.setdefault("paper_run_id", paper_run_id)
+            trade_dict.setdefault("paper_run_id", paper_run_id)
+        if decision_at is not None:
+            trade_dict.setdefault("decision_at", decision_at.isoformat())
+        if submitted_at is not None:
+            trade_dict.setdefault("submitted_at", submitted_at.isoformat())
+        if filled_at is not None:
+            trade_dict.setdefault("filled_at", filled_at.isoformat())
+
+        encoded_exec = json.dumps(_jsonable(exec_dict), sort_keys=True, separators=(",", ":"))
+        encoded_trade = json.dumps(_jsonable(trade_dict), sort_keys=True, separators=(",", ":"))
+        with sqlite3.connect(self._path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "INSERT OR IGNORE INTO paper_executions VALUES (?,?,?,?)",
+                (idempotency_key, plan_id, encoded_exec, recorded_at.isoformat()),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO audit_events VALUES (?,?,?,?,?)",
+                (
+                    f"paper:{idempotency_key}",
+                    plan_id,
+                    "PAPER_EXECUTION",
+                    encoded_exec,
+                    recorded_at.isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO paper_trade_snapshots (
+                    trade_id,decision_id,strategy,asset,horizon,condition_id,
+                    side,status,label,payload_json,observed_at,
+                    decision_at,submitted_at,filled_at
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    trade_id,
+                    decision_id,
+                    strategy,
+                    asset,
+                    horizon,
+                    condition_id,
+                    side,
+                    status,
+                    label,
+                    encoded_trade,
+                    observed_at.isoformat(),
+                    decision_at.isoformat() if decision_at is not None else None,
+                    submitted_at.isoformat() if submitted_at is not None else None,
+                    filled_at.isoformat() if filled_at is not None else None,
+                ),
+            )
+        stored_exec = self.get(idempotency_key)
+        stored_trade = self.trade_by_id(trade_id)
+        if stored_exec is None or stored_trade is None:
+            raise RuntimeError("execution and trade snapshot were not atomically recorded")
+        return stored_exec, stored_trade
 
     def save_abstain(
         self,
@@ -1316,6 +1447,45 @@ class SQLitePaperRepository:
             ),
             Decimal("0"),
         )
+        # F07: Compute daily PnL strictly by explicit UTC settlement day boundary [00:00Z, +24h),
+        # cleanly separated from cumulative all-time PnL and cumulative drawdown.
+        utc_day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+        utc_day_end = utc_day_start + timedelta(days=1)
+        settlement_times = _settlement_timestamps_by_trade_id(self._path)
+
+        def _is_settled_today(item: PaperTradeSnapshot) -> bool:
+            settled_ts = (
+                settlement_times.get(item.trade_id)
+                or _payload_datetime(item.payload.get("settled_at"))
+                or _payload_datetime(item.payload.get("official_resolved_at"))
+                or item.observed_at
+            )
+            return utc_day_start <= settled_ts < utc_day_end
+
+        realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
+        directional_realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in directional_settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
+        structural_realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in structural_settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
         directional_open_cost_basis = sum(
             (_capital_basis(item) for item in directional_open_trades),
             Decimal("0"),
@@ -1428,6 +1598,10 @@ class SQLitePaperRepository:
             "raw_available_capital": str(raw_available_capital),
             "spendable_capital": str(spendable_capital),
             "realized_pnl": str(realized_pnl),
+            "daily_pnl_utc_day": utc_day_start.date().isoformat(),
+            "realized_pnl_today": str(realized_pnl_today),
+            "directional_realized_pnl_today": str(directional_realized_pnl_today),
+            "structural_realized_pnl_today": str(structural_realized_pnl_today),
             "open_cost_basis": str(open_cost_basis),
             "directional_realized_pnl": str(directional_realized_pnl),
             "directional_open_cost_basis": str(directional_open_cost_basis),
@@ -1832,6 +2006,36 @@ def _run_metadata_from_row(row: tuple[object, ...]) -> PaperRunMetadata:
         archive_path=None if row[3] is None else str(row[3]),
         payload=payload,
     )
+
+
+def _settlement_timestamps_by_trade_id(path: Path) -> dict[str, datetime]:
+    if not path.exists():
+        return {}
+    try:
+        with sqlite3.connect(path) as connection:
+            rows = connection.execute(
+                "SELECT trade_id, settled_at FROM paper_trade_settlements"
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[str, datetime] = {}
+    for trade_id, raw_ts in rows:
+        parsed = _payload_datetime(raw_ts)
+        if parsed is not None:
+            out[str(trade_id)] = parsed
+    return out
+
+
+def _migrate_paper_trade_snapshots(connection: sqlite3.Connection) -> None:
+    """Idempotent additive migration for separate decision/submit/fill timestamps (F05)."""
+
+    columns = connection.execute("PRAGMA table_info(paper_trade_snapshots)").fetchall()
+    existing = {str(row[1]) for row in columns}
+    if not existing:
+        return
+    for col_name in ("decision_at", "submitted_at", "filled_at"):
+        if col_name not in existing:
+            connection.execute(f"ALTER TABLE paper_trade_snapshots ADD COLUMN {col_name} TEXT")
 
 
 def _migrate_paper_trade_settlements(connection: sqlite3.Connection) -> None:

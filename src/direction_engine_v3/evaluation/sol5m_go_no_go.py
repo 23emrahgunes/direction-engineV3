@@ -1099,6 +1099,9 @@ def _feature_map(features: object) -> dict[str, tuple[float, datetime | None]]:
 
 
 def _extract_executable_cost(payload: dict[str, object]) -> float | None:
+    fill_fraction = _finite_float(payload.get("fill_fraction"))
+    if fill_fraction is not None and fill_fraction < 1.0 - 1e-9:
+        return None
     for key in (
         "selected_side_executable_cost",
         "selected_side_cost",

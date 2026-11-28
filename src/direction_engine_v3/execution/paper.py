@@ -1,5 +1,6 @@
 """Deterministic PAPER gateway, reconciliation, cancellation, and settlement."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -15,7 +16,11 @@ from direction_engine_v3.domain import (
     TradingMode,
 )
 from direction_engine_v3.domain._validation import require_decimal, require_text, require_utc
-from direction_engine_v3.storage.paper import SQLitePaperRepository, StoredExecution
+from direction_engine_v3.storage.paper import (
+    PaperTradeSnapshot,
+    SQLitePaperRepository,
+    StoredExecution,
+)
 
 _ZERO = Decimal("0")
 
@@ -72,12 +77,95 @@ class PaperGateway:
         kill_switch_active: bool,
         ledger_reconciled: bool,
     ) -> PaperExecutionResult:
+        result, existing = self._prepare_execution(
+            plan,
+            evidence,
+            now=now,
+            kill_switch_active=kill_switch_active,
+            ledger_reconciled=ledger_reconciled,
+        )
+        if existing is not None:
+            return existing
+        stored = self._repository.save_once(
+            idempotency_key=plan.idempotency_key,
+            plan_id=plan.plan_id,
+            payload={"plan": asdict(plan), "result": asdict(result)},
+            recorded_at=now,
+        )
+        return _restore(stored, duplicate=False)
+
+    def execute_with_trade_snapshot(
+        self,
+        plan: ExecutionPlan,
+        evidence: tuple[PaperFillEvidence, ...],
+        *,
+        now: datetime,
+        kill_switch_active: bool,
+        ledger_reconciled: bool,
+        strategy: str,
+        asset: str,
+        horizon: str,
+        condition_id: str,
+        side: str,
+        trade_payload: Mapping[str, object],
+        observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
+    ) -> tuple[PaperExecutionResult, PaperTradeSnapshot]:
+        """Execute a PAPER plan and persist execution + trade snapshot atomically (EXTRA-2)."""
+
+        result, existing = self._prepare_execution(
+            plan,
+            evidence,
+            now=now,
+            kill_switch_active=kill_switch_active,
+            ledger_reconciled=ledger_reconciled,
+        )
+        if existing is not None:
+            existing_trade = self._repository.trade_by_id(plan.idempotency_key)
+            if existing_trade is not None:
+                return existing, existing_trade
+        status = "OPEN" if result.fills else "ACKNOWLEDGED"
+        final_payload = dict(trade_payload)
+        final_payload["fill_status"] = "FILLED" if result.fills else "ACKNOWLEDGED"
+        stored_exec, stored_trade = self._repository.save_execution_and_trade_snapshot_once(
+            idempotency_key=plan.idempotency_key,
+            plan_id=plan.plan_id,
+            execution_payload={"plan": asdict(plan), "result": asdict(result)},
+            recorded_at=now,
+            trade_id=plan.idempotency_key,
+            decision_id=plan.decision_id,
+            strategy=strategy,
+            asset=asset,
+            horizon=horizon,
+            condition_id=condition_id,
+            side=side,
+            status=status,
+            trade_payload=final_payload,
+            observed_at=observed_at,
+            decision_at=decision_at,
+            submitted_at=submitted_at,
+            filled_at=filled_at,
+        )
+        return _restore(stored_exec, duplicate=existing is not None), stored_trade
+
+    def _prepare_execution(
+        self,
+        plan: ExecutionPlan,
+        evidence: tuple[PaperFillEvidence, ...],
+        *,
+        now: datetime,
+        kill_switch_active: bool,
+        ledger_reconciled: bool,
+    ) -> tuple[PaperExecutionResult, PaperExecutionResult | None]:
         require_utc("now", now)
         if plan.mode is not TradingMode.PAPER:
             raise ValueError("PaperGateway accepts PAPER plans only")
         existing = self._repository.get(plan.idempotency_key)
         if existing is not None:
-            return _restore(existing, duplicate=True)
+            restored = _restore(existing, duplicate=True)
+            return restored, restored
         if kill_switch_active or not ledger_reconciled:
             raise RuntimeError("execution-time safety gate denied PAPER plan")
         if now > plan.expires_at:
@@ -134,13 +222,7 @@ class PaperGateway:
         result = PaperExecutionResult(
             plan.plan_id, plan.idempotency_key, tuple(orders), tuple(fills), now
         )
-        stored = self._repository.save_once(
-            idempotency_key=plan.idempotency_key,
-            plan_id=plan.plan_id,
-            payload={"plan": asdict(plan), "result": asdict(result)},
-            recorded_at=now,
-        )
-        return _restore(stored, duplicate=False)
+        return result, None
 
 
 def cancel_order(order: OrderState, *, cancelled_at: datetime) -> OrderState:

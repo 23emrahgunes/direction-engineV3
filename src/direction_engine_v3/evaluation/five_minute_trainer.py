@@ -90,9 +90,21 @@ class TwoSidedValuation:
     up_spread: float | None = None
     down_spread: float | None = None
     fee_formula_mode: str | None = None
+    up_fill_fraction: float | None = None
+    down_fill_fraction: float | None = None
 
     @property
     def both_sides_priced(self) -> bool:
+        if (
+            self.up_fill_fraction is not None
+            and self.up_fill_fraction < 1.0 - 1e-9
+        ):
+            return False
+        if (
+            self.down_fill_fraction is not None
+            and self.down_fill_fraction < 1.0 - 1e-9
+        ):
+            return False
         return (
             self.up_all_in_cost is not None
             and self.down_all_in_cost is not None
@@ -1907,6 +1919,8 @@ def _extract_two_sided_valuation(payload: Mapping[str, object]) -> TwoSidedValua
     implied = _prob_float(val.get("implied_p_up_mid"))
     up_spread = _finite_float(val.get("up_spread"))
     down_spread = _finite_float(val.get("down_spread"))
+    up_fill_fraction = _finite_float(val.get("up_fill_fraction"))
+    down_fill_fraction = _finite_float(val.get("down_fill_fraction"))
     fee_mode = str(val["fee_formula_mode"]) if val.get("fee_formula_mode") is not None else None
     return TwoSidedValuation(
         up_all_in_cost=up_cost,
@@ -1915,6 +1929,8 @@ def _extract_two_sided_valuation(payload: Mapping[str, object]) -> TwoSidedValua
         up_spread=up_spread,
         down_spread=down_spread,
         fee_formula_mode=fee_mode,
+        up_fill_fraction=up_fill_fraction,
+        down_fill_fraction=down_fill_fraction,
     )
 
 
