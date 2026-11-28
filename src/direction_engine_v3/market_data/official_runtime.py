@@ -132,6 +132,7 @@ class _AssetCollectorState:
     parse_failure_count: int = 0
     last_message_at: datetime | None = None
     last_source_timestamp: datetime | None = None
+    last_publisher_timestamp: datetime | None = None
     latest_twap: ChainlinkTwap | None = None
     last_error: str | None = None
     filter_match_count: int = 0
@@ -279,14 +280,29 @@ class ChainlinkTwapCollector:
         *,
         boundary: datetime,
         tolerance: timedelta,
+        max_publish_lag: timedelta | None = None,
     ) -> ChainlinkTwap | None:
         require_utc("boundary", boundary)
         history = self._history.get(asset)
         if not history:
             return None
-        best = min(history, key=lambda item: abs(item.publisher_ts - boundary))
-        if abs(best.publisher_ts - boundary) > tolerance:
+        eligible: list[tuple[datetime, ChainlinkTwap]] = []
+        for item in history:
+            source_ts = item.lineage.source_ts
+            if source_ts is None:
+                continue
+            if max_publish_lag is not None:
+                pub_lag = item.publisher_ts - source_ts
+                if pub_lag < timedelta(0) or pub_lag > max_publish_lag:
+                    continue
+            if abs(source_ts - boundary) <= tolerance:
+                eligible.append((source_ts, item))
+        if not eligible:
             return None
+        _, best = min(
+            eligible,
+            key=lambda pair: (abs(pair[0] - boundary), 0 if pair[0] >= boundary else 1),
+        )
         return best
 
     def recent_history(
@@ -305,7 +321,11 @@ class ChainlinkTwapCollector:
         history = self._history.get(asset)
         if not history:
             return ()
-        return tuple(item for item in history if since <= item.publisher_ts <= until)
+        return tuple(
+            item
+            for item in history
+            if item.lineage.source_ts is not None and since <= item.lineage.source_ts <= until
+        )
 
     def status(self) -> ChainlinkCollectorStatus:
         per_asset = {
@@ -322,6 +342,9 @@ class ChainlinkTwapCollector:
                 else None,
                 "last_source_timestamp": state.last_source_timestamp.isoformat()
                 if state.last_source_timestamp is not None
+                else None,
+                "last_publisher_timestamp": state.last_publisher_timestamp.isoformat()
+                if state.last_publisher_timestamp is not None
                 else None,
                 "history_size": len(self._history.get(asset, ())),
                 "latest_twap": str(state.latest_twap.value)
@@ -380,14 +403,19 @@ class ChainlinkTwapCollector:
         )
 
     def _record(self, twap: ChainlinkTwap) -> None:
+        source_ts = twap.lineage.source_ts
+        if source_ts is None:
+            return
         latest = self._latest.get(twap.asset)
-        if latest is None or twap.publisher_ts >= latest.publisher_ts:
+        latest_source_ts = latest.lineage.source_ts if latest is not None else None
+        if latest_source_ts is None or source_ts >= latest_source_ts:
             self._latest[twap.asset] = twap
             self._asset_state[twap.asset].latest_twap = twap
-            self._asset_state[twap.asset].last_source_timestamp = twap.publisher_ts
+            self._asset_state[twap.asset].last_source_timestamp = source_ts
+            self._asset_state[twap.asset].last_publisher_timestamp = twap.publisher_ts
         history = self._history.setdefault(twap.asset, deque(maxlen=4096))
         if not history or (
-            history[-1].publisher_ts != twap.publisher_ts or history[-1].value != twap.value
+            history[-1].lineage.source_ts != source_ts or history[-1].value != twap.value
         ):
             history.append(twap)
 
@@ -530,8 +558,8 @@ class OfficialPriceToBeatService:
                 )
 
         if discovery.market.horizon is Horizon.ONE_HOUR:
-            return await self._establish_hourly(discovery, identity)
-        return self._establish_short(discovery, identity)
+            return await self._establish_hourly(discovery, identity, observed_at=observed_at)
+        return self._establish_short(discovery, identity, observed_at=observed_at)
 
     def chainlink_status(self) -> ChainlinkCollectorStatus:
         return self._chainlink.status()
@@ -554,8 +582,21 @@ class OfficialPriceToBeatService:
         twap = self._chainlink._latest.get(market.asset)
         if twap is None:
             return None
-        age = observed_at - twap.publisher_ts
-        if age < timedelta(0) or age > self._policy.max_source_age:
+        payload_source_ts = twap.lineage.source_ts
+        if payload_source_ts is None:
+            return None
+        source_age = observed_at - payload_source_ts
+        publisher_age = observed_at - twap.publisher_ts
+        publish_lag = twap.publisher_ts - payload_source_ts
+        if (
+            source_age < timedelta(0)
+            or source_age > self._policy.max_source_age
+            or publisher_age < timedelta(0)
+            or publisher_age > self._policy.max_source_age
+            or publish_lag < timedelta(0)
+            or publish_lag > self._policy.max_receive_latency
+            or twap.lineage.recv_ts > observed_at
+        ):
             return None
         try:
             return official_reference_from_chainlink_twap(
@@ -572,12 +613,20 @@ class OfficialPriceToBeatService:
         self,
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         market = discovery.market
+        effective_tolerance = (
+            min(self._policy.boundary_tolerance, timedelta(seconds=15))
+            if market.horizon is Horizon.FIVE_MINUTES
+            else self._policy.boundary_tolerance
+        )
         twap = self._chainlink.opening_twap(
             market.asset,
             boundary=market.window_start,
-            tolerance=self._policy.boundary_tolerance,
+            tolerance=effective_tolerance,
+            max_publish_lag=self._policy.max_receive_latency,
         )
         if twap is None:
             return PriceToBeatResolution(
@@ -593,12 +642,14 @@ class OfficialPriceToBeatService:
             normalized_ts=twap.lineage.normalized_ts,
             is_price_to_beat=True,
         )
-        return self._establish(discovery, identity, reference)
+        return self._establish(discovery, identity, reference, observed_at=observed_at)
 
     async def _establish_hourly(
         self,
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         try:
             candle = await self._binance_hourly.fetch_candle(discovery)
@@ -619,7 +670,7 @@ class OfficialPriceToBeatService:
                 "PTB_UNAVAILABLE",
                 f"{reason}:{type(exc).__name__}",
             )
-        return self._establish(discovery, identity, reference)
+        return self._establish(discovery, identity, reference, observed_at=observed_at)
 
     def _short_unavailable_reason(self, asset: Asset) -> str:
         status = self._chainlink.status()
@@ -638,8 +689,18 @@ class OfficialPriceToBeatService:
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
         reference: OfficialReference,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         try:
+            if observed_at < reference.recv_ts:
+                raise ReferenceUnavailableError("official reference recv_ts is in the future")
+            if reference.publisher_ts is not None:
+                publish_lag = reference.publisher_ts - reference.source_ts
+                if publish_lag < timedelta(0) or publish_lag > self._policy.max_receive_latency:
+                    raise ReferenceUnavailableError(
+                        "official reference payload source_ts lags publisher_ts beyond policy"
+                    )
             record = establish_price_to_beat(
                 discovery,
                 reference,

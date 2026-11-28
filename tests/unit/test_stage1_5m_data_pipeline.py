@@ -169,7 +169,32 @@ def test_binance_collector_eliminates_cross_horizon_pollution_and_parses_l5_and_
         assets=(Asset.SOL, Asset.BTC),
     )
 
-    # Inject two earlier WS ticks + one perp trade for 3 distinct timestamps.
+    # Bootstrap local books with initial REST snapshots before sequential WS deltas.
+    sol_init_ts = NOW - timedelta(seconds=70)
+    btc_init_ts = NOW - timedelta(seconds=70)
+    collector.apply_rest_depth_snapshot(
+        Asset.SOL,
+        {
+            "lastUpdateId": 4899,
+            "bids": [["149.70", "15.0"], ["149.68", "10.0"]],
+            "asks": [["150.10", "10.0"], ["150.12", "10.0"]],
+        },
+        recv_ts=sol_init_ts,
+        normalized_ts=sol_init_ts,
+        recv_monotonic_ns=1,
+    )
+    collector.apply_rest_depth_snapshot(
+        Asset.BTC,
+        {
+            "lastUpdateId": 9899,
+            "bids": [["79900.0", "5.0"], ["79890.0", "5.0"]],
+            "asks": [["80200.0", "5.0"], ["80210.0", "5.0"]],
+        },
+        recv_ts=btc_init_ts,
+        normalized_ts=btc_init_ts,
+        recv_monotonic_ns=1,
+    )
+    # Inject two sequential WS diff-depth deltas + one perp trade.
     for idx, (offset_s, price_str) in enumerate(((40, "149.80"), (20, "149.90"))):
         ts_ms = int((NOW - timedelta(seconds=offset_s)).timestamp() * 1000)
         collector.ingest_ws_spot_depth(
@@ -181,7 +206,7 @@ def test_binance_collector_eliminates_cross_horizon_pollution_and_parses_l5_and_
                 "U": 4900 + idx,
                 "u": 4900 + idx,
                 "b": [[price_str, "15.0"]],
-                "a": [[str(Decimal(price_str) + Decimal("0.02")), "10.0"]],
+                "a": [[str(Decimal(price_str) + Decimal("0.22")), "10.0"]],
             },
         )
         collector.ingest_ws_spot_depth(
@@ -193,7 +218,7 @@ def test_binance_collector_eliminates_cross_horizon_pollution_and_parses_l5_and_
                 "U": 9900 + idx,
                 "u": 9900 + idx,
                 "b": [[str(Decimal("80000") + Decimal(idx * 100)), "5.0"]],
-                "a": [[str(Decimal("80002") + Decimal(idx * 100)), "5.0"]],
+                "a": [[str(Decimal("80150") + Decimal(idx * 10)), "5.0"]],
             },
         )
     collector.ingest_ws_perp_trade(

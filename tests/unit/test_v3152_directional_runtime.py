@@ -225,7 +225,7 @@ def test_external_temporal_state_requires_real_warmup_and_no_future_data() -> No
     ready = state.build_snapshot(
         asset=Asset.BTC,
         current_reference=_proxy("proxy-x", "60030", NOW + timedelta(seconds=2)),
-        observed_at=NOW + timedelta(seconds=2),
+        observed_at=NOW + timedelta(seconds=2, milliseconds=30),
     )
     assert ready.reason == "FEATURES_READY"
     assert ready.snapshot is not None

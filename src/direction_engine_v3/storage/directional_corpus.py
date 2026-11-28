@@ -3,7 +3,7 @@
 import json
 import math
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1423,11 +1423,18 @@ class SQLiteDirectionalCorpusRepository:
         }
 
     def pending_checkpoint_label_candidates(
-        self, *, now: datetime, limit: int
+        self,
+        *,
+        now: datetime,
+        limit: int,
+        excluded_condition_ids: Collection[str] = (),
+        attempt_counts: Mapping[str, int] | None = None,
     ) -> tuple[DirectionalCheckpointLabelCandidate, ...]:
         require_utc("now", now)
         if limit < 1:
             raise ValueError("limit must be positive")
+        excluded = set(excluded_condition_ids)
+        attempts_by_cid = attempt_counts or {}
         with sqlite3.connect(self._path) as connection:
             rows = connection.execute(
                 """
@@ -1441,28 +1448,42 @@ class SQLiteDirectionalCorpusRepository:
                 GROUP BY condition_id,asset,horizon
                 ORDER BY CASE WHEN horizon = '5m' THEN 0 ELSE 1 END,
                          first_observed_at ASC
-                LIMIT ?
                 """,
-                (limit,),
             ).fetchall()
-        candidates: list[DirectionalCheckpointLabelCandidate] = []
+        ranked: list[
+            tuple[tuple[int, int, int, str], DirectionalCheckpointLabelCandidate]
+        ] = []
         for row in rows:
+            condition_id = str(row[0])
+            if condition_id in excluded:
+                continue
             payload = json.loads(str(row[3]))
             if not isinstance(payload, dict):
                 payload = {}
-            candidates.append(
-                DirectionalCheckpointLabelCandidate(
-                    condition_id=str(row[0]),
-                    asset=Asset(str(row[1])),
-                    horizon=Horizon(str(row[2])),
-                    market_id=_optional_text(payload.get("market_id")),
-                    window_start=_optional_datetime(payload.get("window_start")),
-                    window_end=_optional_datetime(payload.get("window_end")),
-                    checkpoint_row_count=int(row[4] or 0),
-                    unlabeled_row_count=int(row[5] or 0),
-                )
+            window_end = _optional_datetime(payload.get("window_end"))
+            if window_end is not None and window_end <= now:
+                eligibility_rank = 0
+            elif window_end is None:
+                eligibility_rank = 1
+            else:
+                eligibility_rank = 2
+            horizon = Horizon(str(row[2]))
+            horizon_rank = 0 if horizon is Horizon.FIVE_MINUTES else 1
+            prior_attempts = int(attempts_by_cid.get(condition_id, 0))
+            first_obs = str(row[6] or "")
+            candidate = DirectionalCheckpointLabelCandidate(
+                condition_id=condition_id,
+                asset=Asset(str(row[1])),
+                horizon=horizon,
+                market_id=_optional_text(payload.get("market_id")),
+                window_start=_optional_datetime(payload.get("window_start")),
+                window_end=window_end,
+                checkpoint_row_count=int(row[4] or 0),
+                unlabeled_row_count=int(row[5] or 0),
             )
-        return tuple(candidates)
+            ranked.append(((eligibility_rank, prior_attempts, horizon_rank, first_obs), candidate))
+        ranked.sort(key=lambda item: item[0])
+        return tuple(candidate for _, candidate in ranked[:limit])
 
     def unlabeled_checkpoint_conditions(
         self, *, limit: int = 5_000
@@ -1724,6 +1745,12 @@ def _label_from_outcome(outcome: Mapping[str, object]) -> str | None:
     return None
 
 
+def _required_signal_features_for_version(feature_set_version: object) -> frozenset[str]:
+    if isinstance(feature_set_version, str) and "v2" in feature_set_version.lower():
+        return REQUIRED_SIGNAL_FEATURES_V2
+    return REQUIRED_SIGNAL_FEATURES
+
+
 def _empty_readiness_bucket(asset: Asset, horizon: Horizon) -> dict[str, Any]:
     return {
         "asset": asset.value,
@@ -1747,6 +1774,9 @@ def _empty_readiness_bucket(asset: Asset, horizon: Horizon) -> dict[str, Any]:
         "feature_schema_counts": {},
         "dataset_schema_counts": {},
         "missing_feature_counts": {},
+        "missing_required_features": [],
+        "missing_required_feature_row_count": 0,
+        "invalid_source_timestamp_count": 0,
         "feature_observation_counts": {},
         "placeholder_zero_features": [],
         "non_finite_feature_count": 0,
@@ -1784,11 +1814,20 @@ def _accumulate_feature_quality(
     feature_vector = payload.get("feature_vector")
     if not isinstance(feature_vector, dict):
         _increment_nested_int(bucket, "missing_feature_counts", "feature_vector")
+        bucket["missing_required_feature_row_count"] = (
+            _int_field(bucket, "missing_required_feature_row_count") + 1
+        )
         return
     generated_at = _optional_datetime(feature_vector.get("generated_at")) or observed_at
+    required_features = _required_signal_features_for_version(
+        feature_vector.get("feature_set_version")
+    )
     features = feature_vector.get("features")
     if not isinstance(features, list) or not features:
         _increment_nested_int(bucket, "missing_feature_counts", "features")
+        bucket["missing_required_feature_row_count"] = (
+            _int_field(bucket, "missing_required_feature_row_count") + 1
+        )
         return
     values_by_name = bucket["_feature_values"]
     if not isinstance(values_by_name, dict):
@@ -1807,8 +1846,12 @@ def _accumulate_feature_quality(
         outcome_values_by_name = {}
         bucket["_outcome_feature_values"] = outcome_values_by_name
     label = _label_from_outcome(outcome) if outcome is not None else None
+    seen_valid_finite: set[str] = set()
     for item in features:
         if not isinstance(item, dict):
+            bucket["non_finite_feature_count"] = (
+                _int_field(bucket, "non_finite_feature_count") + 1
+            )
             continue
         name = str(item.get("name") or "UNKNOWN")
         _increment_nested_int(bucket, "feature_observation_counts", name)
@@ -1822,6 +1865,7 @@ def _accumulate_feature_quality(
                     _int_field(bucket, "non_finite_feature_count") + 1
                 )
         else:
+            seen_valid_finite.add(name)
             values = values_by_name.setdefault(name, [])
             if isinstance(values, list):
                 values.append(numeric)
@@ -1847,10 +1891,21 @@ def _accumulate_feature_quality(
             if isinstance(placeholders, list) and name not in placeholders:
                 placeholders.append(name)
         source_ts = _optional_datetime(item.get("source_ts"))
-        if source_ts is not None and source_ts > generated_at:
+        if source_ts is None:
+            bucket["invalid_source_timestamp_count"] = (
+                _int_field(bucket, "invalid_source_timestamp_count") + 1
+            )
+        elif source_ts > generated_at:
             bucket["future_timestamp_violations"] = (
                 _int_field(bucket, "future_timestamp_violations") + 1
             )
+    missing_req = required_features - seen_valid_finite
+    if missing_req:
+        bucket["missing_required_feature_row_count"] = (
+            _int_field(bucket, "missing_required_feature_row_count") + 1
+        )
+        for req_name in missing_req:
+            _increment_nested_int(bucket, "missing_feature_counts", req_name)
 
 
 def _increment_nested_int(bucket: dict[str, Any], field: str, key: str) -> None:
@@ -1902,6 +1957,12 @@ def _finalize_readiness_bucket(bucket: dict[str, Any]) -> None:
         count = int(timing.get("count", 0))
         within = int(timing.get("within_tolerance_count", 0))
         timing["within_tolerance_rate"] = str(within / count) if count else "0"
+    schema_counts = bucket.get("feature_schema_counts", {})
+    uses_v2 = isinstance(schema_counts, dict) and any(
+        "v2" in str(key).lower() for key in schema_counts
+    )
+    required_signal_set = REQUIRED_SIGNAL_FEATURES_V2 if uses_v2 else REQUIRED_SIGNAL_FEATURES
+    bucket["variance_gate_features"] = sorted(required_signal_set)
     values_by_name = bucket.pop("_feature_values", {})
     labeled_values_by_name = bucket.pop("_labeled_feature_values", {})
     checkpoint_values_by_name = bucket.pop("_checkpoint_feature_values", {})
@@ -1923,14 +1984,22 @@ def _finalize_readiness_bucket(bucket: dict[str, Any]) -> None:
                     if isinstance(labeled_values_by_name, dict)
                     else []
                 ),
-                "variance_gate": name_text in REQUIRED_SIGNAL_FEATURES,
+                "variance_gate": name_text in required_signal_set,
                 "placeholder_non_signal": name_text in PLACEHOLDER_NON_SIGNAL_FEATURES,
                 "current_threshold": "unique_values > 1",
             }
             if len(values) > 1 and len(set(values)) <= 1:
                 zero_variance.append(name_text)
-                if name_text in REQUIRED_SIGNAL_FEATURES:
+                if name_text in required_signal_set:
                     variance_failed_features.append(name_text)
+    missing_required_features = sorted(
+        name
+        for name in required_signal_set
+        if not isinstance(values_by_name, dict)
+        or not isinstance(values_by_name.get(name), list)
+        or len(values_by_name.get(name, [])) == 0
+    )
+    bucket["missing_required_features"] = missing_required_features
     bucket["zero_variance_features"] = sorted(zero_variance)
     bucket["variance_failed_features"] = sorted(variance_failed_features)
     bucket["feature_statistics"] = feature_statistics
@@ -1944,14 +2013,35 @@ def _finalize_readiness_bucket(bucket: dict[str, Any]) -> None:
         _failing_feature_detail(name, feature_statistics.get(name, {}))
         for name in sorted(variance_failed_features)
     ]
+    row_count = _int_field(bucket, "row_count")
+    missing_feature_counts = bucket.get("missing_feature_counts", {})
+    missing_required_rows = _int_field(bucket, "missing_required_feature_row_count")
+    invalid_ts_count = _int_field(bucket, "invalid_source_timestamp_count")
+    has_missing_feature_failure = row_count > 0 and (
+        missing_required_rows > 0
+        or bool(missing_required_features)
+        or (
+            isinstance(missing_feature_counts, dict)
+            and (
+                int(missing_feature_counts.get("feature_vector", 0)) > 0
+                or int(missing_feature_counts.get("features", 0)) > 0
+                or any(
+                    int(missing_feature_counts.get(req, 0)) > 0
+                    for req in required_signal_set
+                )
+            )
+        )
+    )
     failed_gates: list[str] = []
-    if _int_field(bucket, "official_label_conflict_count") > 0 or _int_field(
-        bucket, "future_timestamp_violations"
-    ) > 0:
+    if (
+        _int_field(bucket, "official_label_conflict_count") > 0
+        or _int_field(bucket, "future_timestamp_violations") > 0
+        or invalid_ts_count > 0
+    ):
         failed_gates.append("DATA_INTEGRITY_BLOCKED")
     if len(bucket["feature_schema_counts"]) > 1:
         failed_gates.append("SCHEMA_INCOMPATIBLE")
-    if _int_field(bucket, "non_finite_feature_count") > 0:
+    if _int_field(bucket, "non_finite_feature_count") > 0 or has_missing_feature_failure:
         failed_gates.append("FEATURE_COMPLETENESS_FAILED")
     if labeled <= 0:
         failed_gates.append("COLLECTING")
@@ -1996,7 +2086,7 @@ def _feature_classification(name: str) -> str:
         return "PLACEHOLDER_NON_SIGNAL"
     if name in DERIVED_DIAGNOSTIC_FEATURES:
         return "DERIVED_DIAGNOSTIC"
-    if name in REQUIRED_SIGNAL_FEATURES:
+    if name in REQUIRED_SIGNAL_FEATURES or name in REQUIRED_SIGNAL_FEATURES_V2:
         return "REQUIRED_SIGNAL_FEATURE"
     return "UNKNOWN"
 
@@ -2104,6 +2194,10 @@ def _is_training_ready_payload(payload: Mapping[str, object]) -> bool:
         return False
     if not isinstance(features, list) or not features:
         return False
+    generated_at = _optional_datetime(feature_vector.get("generated_at"))
+    if generated_at is None:
+        return False
+    required_features = _required_signal_features_for_version(feature_set_version)
     names: set[str] = set()
     for item in features:
         if not isinstance(item, dict):
@@ -2114,10 +2208,17 @@ def _is_training_ready_payload(payload: Mapping[str, object]) -> bool:
         lowered = name.lower()
         if any(term in lowered for term in ("polymarket", "clob", "contract_price")):
             return False
-        if "value" not in item or "source_ts" not in item:
+        numeric = _optional_float(item.get("value"))
+        if numeric is None:
+            return False
+        source_ts = _optional_datetime(item.get("source_ts"))
+        if source_ts is None or source_ts > generated_at:
             return False
         names.add(name)
+    if not required_features.issubset(names):
+        return False
     ptb = payload.get("price_to_beat")
-    return bool(
-        isinstance(ptb, dict) and ptb.get("persistence_id") and ptb.get("value")
-    )
+    if not isinstance(ptb, dict) or not ptb.get("persistence_id"):
+        return False
+    ptb_val = _optional_float(ptb.get("value"))
+    return ptb_val is not None and ptb_val > 0.0

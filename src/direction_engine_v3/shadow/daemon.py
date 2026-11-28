@@ -3511,11 +3511,13 @@ async def run_daemon(
         feature_state = ExternalTemporalState(
             max_age=timedelta(seconds=180),
             minimum_points=3,
+            minimum_span=timedelta(seconds=60),
             deduplicate_source_identities=True,
         )
         diagnostic_feature_state = ExternalTemporalState(
             max_age=timedelta(seconds=180),
             minimum_points=3,
+            minimum_span=timedelta(seconds=60),
             deduplicate_source_identities=True,
         )
         binance_collector = BinanceExternalCollector(
