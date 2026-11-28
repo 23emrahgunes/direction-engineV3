@@ -119,11 +119,13 @@ from direction_engine_v3.pricing import (
     simulate_depth,
 )
 from direction_engine_v3.risk import (
+    KellySizingPolicy,
     LiquidityEvidence,
     OpenExposure,
     PortfolioState,
     RiskPolicy,
     assess_candidate,
+    size_binary_fractional_kelly,
 )
 from direction_engine_v3.router import (
     ClaimStatus,
@@ -183,6 +185,21 @@ _PAPER_RECENT_PERFORMANCE_LIMIT = 20
 _PAPER_RECENT_MIN_WIN_RATE = Decimal("0.35")
 _PAPER_RECENT_MAX_LOSS_USDC = Decimal("-5.00")
 _PAPER_POOR_PERFORMANCE_REDUCED_STAKE_USDC = Decimal("0.75")
+_RISK_MAX_PER_ASSET_EXPOSURE_RATIO = Decimal("0.15")
+_RISK_MAX_PER_HORIZON_EXPOSURE_RATIO = Decimal("0.25")
+_RISK_MAX_DAILY_LOSS_RATIO = Decimal("0.10")
+_RISK_MAX_DIRECTIONAL_STAKE_EQUITY_RATIO = Decimal("0.05")
+_RISK_MAX_DIRECTIONAL_STAKE_CAP_USDC = Decimal("5.00")
+_RISK_MAX_BOOK_AGE = timedelta(seconds=15)
+_RISK_MAX_STATE_AGE = timedelta(seconds=30)
+_RISK_MAX_SPREAD = Decimal("0.08")
+_RISK_MAX_PRICE_IMPACT = Decimal("0.04")
+_KELLY_SIZING_POLICY = KellySizingPolicy(
+    kelly_fraction=Decimal("0.25"),
+    max_equity_fraction_per_trade=_RISK_MAX_DIRECTIONAL_STAKE_EQUITY_RATIO,
+    max_stake_usdc=_RISK_MAX_DIRECTIONAL_STAKE_CAP_USDC,
+    min_stake_usdc=Decimal("0.25"),
+)
 _PAPER_SETTLEMENT_SCAN_TIMEOUT_SECONDS = 20.0
 _SETTLEMENT_AND_REPORT_INTERVAL_SECONDS = 30.0
 _BUCKET_COLLECTION_TIMEOUT_SECONDS = 75.0
@@ -1462,6 +1479,7 @@ class ShadowDaemon:
                         calibration_version=calibration.calibration_version
                         if calibration is not None
                         else None,
+                        uncertainty_buffer=directional_policy.uncertainty_buffer,
                     )
                 )
             else:
@@ -1796,6 +1814,7 @@ class ShadowDaemon:
         down_pricing: DepthSimulation | None,
         forecast: ProbabilityForecast | None,
         calibration_version: str | None,
+        uncertainty_buffer: Decimal = Decimal("0.01"),
     ) -> tuple[bool, dict[str, object], int]:
         assert state.discovery is not None
         market = state.discovery.market
@@ -1885,6 +1904,66 @@ class ShadowDaemon:
             execution_fee,
             reduced_stake_payload,
         ) = _apply_paper_directional_reduced_stake(candidate, pricing, brake)
+        kelly_payload: dict[str, object] = {}
+        if (
+            assessment.selected_probability is not None
+            and pricing.all_in_cost_per_share is not None
+            and pricing.filled_quantity > Decimal("0")
+        ):
+            current_equity = brake.paper_current_equity or Decimal(PAPER_INITIAL_EQUITY_USDC)
+            kelly = size_binary_fractional_kelly(
+                selected_probability=assessment.selected_probability,
+                uncertainty_buffer=uncertainty_buffer,
+                all_in_cost_per_share=pricing.all_in_cost_per_share,
+                current_equity_usdc=current_equity,
+                max_affordable_capital=candidate.required_capital,
+                policy=_KELLY_SIZING_POLICY,
+            )
+            kelly_payload = kelly.as_dict()
+            if not kelly.approved:
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason=kelly.reason,
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "label": _PAPER_LABEL,
+                        **reduced_stake_payload,
+                        **kelly_payload,
+                    },
+                )
+                return (
+                    False,
+                    {
+                        "router_status": kelly.reason,
+                        "risk_approved": False,
+                        "risk_reasons": [kelly.reason],
+                        **reduced_stake_payload,
+                        **kelly_payload,
+                    },
+                    abstains,
+                )
+            if kelly.target_stake_usdc < candidate.required_capital:
+                execution_quantity = kelly.target_shares
+                fee_ratio = execution_quantity / pricing.filled_quantity
+                execution_fee = pricing.total_fee_usdc * fee_ratio
+                expected_net_value = (
+                    candidate.expected_net_value * execution_quantity / pricing.filled_quantity
+                )
+                candidate = replace(
+                    candidate,
+                    required_capital=kelly.target_stake_usdc,
+                    expected_net_value=expected_net_value,
+                )
+        sizing_payload = {
+            **reduced_stake_payload,
+            **kelly_payload,
+            "underdog_selected": (
+                assessment.selected_probability is not None
+                and assessment.selected_probability < Decimal("0.50")
+            ),
+        }
         capital = _paper_capital_gate(
             paper_summary,
             candidate.required_capital,
@@ -1915,7 +1994,7 @@ class ShadowDaemon:
                 "legacy_missing_window_end_count": paper_summary.get(
                     "legacy_missing_window_end_count"
                 ),
-                **reduced_stake_payload,
+                **sizing_payload,
             }
             abstains = self._record_abstain(
                 state,
@@ -1968,6 +2047,8 @@ class ShadowDaemon:
             state,
             portfolio_state=portfolio_state,
             approved_id=f"risk:{candidate.candidate_id}",
+            pricing=pricing,
+            required_shares=execution_quantity,
         )
         if not risk.approved:
             risk_diagnostics = _portfolio_risk_diagnostics(
@@ -1984,6 +2065,7 @@ class ShadowDaemon:
                     "candidate_id": candidate.candidate_id,
                     "risk_decision_id": risk.risk_decision_id,
                     **risk_diagnostics,
+                    **sizing_payload,
                     "label": _PAPER_LABEL,
                 },
             )
@@ -1995,6 +2077,7 @@ class ShadowDaemon:
                     "risk_approved": False,
                     "risk_reasons": list(risk.reason_codes),
                     **risk_diagnostics,
+                    **sizing_payload,
                 },
                 abstains,
             )
@@ -2057,7 +2140,7 @@ class ShadowDaemon:
                 "calibration_version": calibration_version,
                 "risk_decision_id": risk.risk_decision_id,
                 "risk_approved": True,
-                **reduced_stake_payload,
+                **sizing_payload,
                 "fill_status": "FILLED" if result.fills else "ACKNOWLEDGED",
                 "position_status": "OPEN",
                 "real_order_submission": False,
@@ -2073,7 +2156,7 @@ class ShadowDaemon:
                 "risk_approved": True,
                 "paper_trade_id": trade.trade_id,
                 "paper_fill_status": "FILLED" if result.fills else "ACKNOWLEDGED",
-                **reduced_stake_payload,
+                **sizing_payload,
             },
             0,
         )
@@ -3675,29 +3758,25 @@ def _risk_decision(
     *,
     portfolio_state: PortfolioState | None = None,
     approved_id: str,
+    pricing: DepthSimulation | None = None,
+    required_shares: Decimal | None = None,
 ) -> RiskDecision:
     paper_equity = Decimal(PAPER_INITIAL_EQUITY_USDC)
-    liquidity = None
-    if (
-        state.up_book is not None
-        and state.down_book is not None
-        and (state.fee_schedule is not None or state.up_fee_schedule is not None)
-    ):
-        book = state.up_book
-        if book.asks and book.bids:
-            liquidity = LiquidityEvidence(
-                state.observed_at,
-                state.observed_at - (book.lineage.source_ts or book.lineage.recv_ts),
-                book.asks[0].price - book.bids[0].price,
-                max(book.asks[0].quantity, book.bids[0].quantity),
-                Decimal("1"),
-                Decimal("0"),
-                Decimal("1"),
-                1,
-                True,
-                True,
-                True,
-            )
+    liquidity = _build_risk_liquidity_evidence(
+        candidate=candidate,
+        state=state,
+        pricing=pricing,
+        required_shares=required_shares,
+    )
+    max_total_exposure = paper_equity * _PAPER_MAX_OPEN_EXPOSURE_RATIO
+    max_per_asset = paper_equity * _RISK_MAX_PER_ASSET_EXPOSURE_RATIO
+    max_per_horizon = paper_equity * _RISK_MAX_PER_HORIZON_EXPOSURE_RATIO
+    max_daily_loss = paper_equity * _RISK_MAX_DAILY_LOSS_RATIO
+    max_drawdown = paper_equity * _PAPER_DRAWDOWN_BRAKE_RATIO
+    max_directional_stake = min(
+        _RISK_MAX_DIRECTIONAL_STAKE_CAP_USDC,
+        max(Decimal("1.00"), paper_equity * _RISK_MAX_DIRECTIONAL_STAKE_EQUITY_RATIO),
+    )
     return assess_candidate(
         candidate,
         asset=market.asset,
@@ -3708,25 +3787,126 @@ def _risk_decision(
             paper_equity, (), Decimal("0"), Decimal("0"), 0, None, False, True, state.observed_at
         ),
         policy=RiskPolicy(
-            20,
-            paper_equity,
-            paper_equity,
-            paper_equity,
-            paper_equity,
-            20,
-            Decimal("5"),
-            paper_equity,
-            paper_equity,
-            _DIRECTIONAL_CONSECUTIVE_LOSS_LIMIT,
-            timedelta(seconds=60),
-            timedelta(seconds=60),
-            Decimal("1"),
-            Decimal("1"),
-            Decimal("0"),
-            1,
+            maximum_positions=_PAPER_MAX_OPEN_DIRECTIONAL_POSITIONS,
+            maximum_total_exposure=max_total_exposure,
+            maximum_per_asset_exposure=max_per_asset,
+            maximum_per_horizon_exposure=max_per_horizon,
+            maximum_crypto_cluster_exposure=max_total_exposure,
+            maximum_overlapping_positions_per_asset=_PAPER_MAX_OPEN_DIRECTIONAL_POSITIONS_PER_ASSET,
+            maximum_directional_stake=max_directional_stake,
+            maximum_daily_loss=max_daily_loss,
+            maximum_drawdown=max_drawdown,
+            consecutive_loss_limit=_DIRECTIONAL_CONSECUTIVE_LOSS_LIMIT,
+            maximum_state_age=_RISK_MAX_STATE_AGE,
+            maximum_book_age=_RISK_MAX_BOOK_AGE,
+            maximum_spread=_RISK_MAX_SPREAD,
+            maximum_price_impact=_RISK_MAX_PRICE_IMPACT,
+            minimum_depth_persistence=Decimal("0"),
+            minimum_persistence_observations=1,
         ),
         assessed_at=state.observed_at,
         risk_decision_id=approved_id,
+    )
+
+
+def _build_risk_liquidity_evidence(
+    *,
+    candidate: StrategyCandidate,
+    state: ShadowMarketState,
+    pricing: DepthSimulation | None,
+    required_shares: Decimal | None,
+) -> LiquidityEvidence | None:
+    if candidate.strategy is StrategyKind.DIRECTIONAL_EDGE:
+        if candidate.outcome_side is OutcomeSide.DOWN:
+            book = state.down_book
+            fee = state.down_fee_schedule or state.fee_schedule
+        else:
+            book = state.up_book
+            fee = state.up_fee_schedule or state.fee_schedule
+        if book is None or not book.asks or not book.bids:
+            return None
+        book_ts = book.lineage.source_ts or book.lineage.recv_ts
+        if book_ts > state.observed_at:
+            observed_at = book_ts
+            source_age = timedelta(0)
+        else:
+            observed_at = state.observed_at
+            source_age = state.observed_at - book_ts
+        spread = max(Decimal("0"), min(Decimal("1"), book.asks[0].price - book.bids[0].price))
+        ask_depth = sum((level.quantity for level in book.asks), Decimal("0"))
+        executable_depth = pricing.executable_depth if pricing is not None else ask_depth
+        if required_shares is not None and required_shares > Decimal("0"):
+            req_depth = required_shares
+        elif pricing is not None and pricing.requested_quantity > Decimal("0"):
+            req_depth = pricing.requested_quantity
+        else:
+            req_depth = max(Decimal("1"), book.minimum_order_size)
+        raw_impact = (
+            pricing.depth_impact_per_share
+            if pricing is not None and pricing.depth_impact_per_share is not None
+            else Decimal("0")
+        )
+        price_impact = max(Decimal("0"), min(Decimal("1"), raw_impact))
+        return LiquidityEvidence(
+            observed_at=observed_at,
+            source_age=source_age,
+            spread=spread,
+            executable_depth=executable_depth,
+            required_depth=req_depth,
+            price_impact=price_impact,
+            persistence_ratio=Decimal("1"),
+            persistence_observations=1,
+            sequence_valid=True,
+            transport_healthy=True,
+            fee_schedule_available=fee is not None,
+        )
+
+    # Structural / two-leg strategies must verify both UP and DOWN books conservatively
+    up_book = state.up_book
+    down_book = state.down_book
+    up_fee = state.up_fee_schedule or state.fee_schedule
+    down_fee = state.down_fee_schedule or state.fee_schedule
+    if (
+        up_book is None
+        or down_book is None
+        or not up_book.asks
+        or not up_book.bids
+        or not down_book.asks
+        or not down_book.bids
+    ):
+        return None
+    up_ts = up_book.lineage.source_ts or up_book.lineage.recv_ts
+    down_ts = down_book.lineage.source_ts or down_book.lineage.recv_ts
+    latest_ts = max(up_ts, down_ts)
+    if latest_ts > state.observed_at:
+        observed_at = latest_ts
+        source_age = timedelta(0)
+    else:
+        observed_at = state.observed_at
+        source_age = max(state.observed_at - up_ts, state.observed_at - down_ts)
+    up_spread = max(Decimal("0"), min(Decimal("1"), up_book.asks[0].price - up_book.bids[0].price))
+    down_spread = max(
+        Decimal("0"), min(Decimal("1"), down_book.asks[0].price - down_book.bids[0].price)
+    )
+    up_ask_depth = sum((level.quantity for level in up_book.asks), Decimal("0"))
+    down_ask_depth = sum((level.quantity for level in down_book.asks), Decimal("0"))
+    req_depth = (
+        required_shares
+        if required_shares is not None and required_shares > Decimal("0")
+        else max(Decimal("1"), up_book.minimum_order_size, down_book.minimum_order_size)
+    )
+    return LiquidityEvidence(
+        observed_at=observed_at,
+        source_age=source_age,
+        spread=max(up_spread, down_spread),
+        executable_depth=min(up_ask_depth, down_ask_depth),
+        required_depth=req_depth,
+        price_impact=Decimal("0"),
+        persistence_ratio=Decimal("1"),
+        persistence_observations=1,
+        sequence_valid=True,
+        transport_healthy=True,
+        fee_schedule_available=(up_fee is not None and down_fee is not None),
     )
 
 
