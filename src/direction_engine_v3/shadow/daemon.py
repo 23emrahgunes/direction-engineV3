@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 
 from direction_engine_v3.adapters.binance import parse_depth_top, parse_rest_aggregate_trade
+from direction_engine_v3.adapters.chainlink import PolyBoltCredentials
 from direction_engine_v3.adapters.polymarket import (
     CLOB_BOOK_URL,
     CLOB_FEE_RATE_URL,
@@ -278,6 +279,7 @@ class ShadowMarketState:
     down_fee_schedule: FeeSchedule | None = None
     diagnostic_directional_features: FeatureVector | None = None
     feature_integrity_comparison: Mapping[str, object] | None = None
+    live_official_stream_ready: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,6 +613,11 @@ class PublicShadowDataClient:
                 )
             )
         fee = _shared_fee_schedule(up_fee, down_fee)
+        live_official_ready: bool | None = None
+        if self._official_ptb is not None and bucket.horizon is not Horizon.ONE_HOUR:
+            live_official_ready = self._official_ptb.live_stream_ready(
+                bucket.asset, observed_at=evaluation_at
+            )
         return ShadowMarketState(
             bucket=bucket,
             discovery=discovery,
@@ -634,6 +641,7 @@ class PublicShadowDataClient:
             down_fee_schedule=down_fee,
             diagnostic_directional_features=diagnostic_features,
             feature_integrity_comparison=feature_integrity_comparison,
+            live_official_stream_ready=live_official_ready,
         )
 
     async def discover_market(
@@ -778,16 +786,19 @@ class PublicShadowDataClient:
         self, raw: object, discovery: MarketDiscovery, side: OutcomeSide
     ) -> FeeSchedule:
         token_id = {token.outcome: token.token_id for token in discovery.market.tokens}[side]
+        recv_ts = self._clock.utc_now()
         return parse_fee_rate(
             raw,
             condition_id=discovery.market.condition_id,
             token_id=token_id,
             expected_token_id=token_id,
-            recv_ts=self._clock.utc_now(),
+            recv_ts=recv_ts,
             normalized_ts=self._clock.utc_now(),
             recv_monotonic_ns=self._clock.monotonic_ns(),
             dynamic_crypto_curve=discovery.market.horizon
-            in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES},
+            in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES, Horizon.ONE_HOUR},
+            market_category="crypto",
+            effective_at=recv_ts,
         )
 
     def _parse_proxy_depth(
@@ -3200,7 +3211,14 @@ def _shared_fee_schedule(
 ) -> FeeSchedule | None:
     if up_fee is None or down_fee is None:
         return None
-    if up_fee.taker_base_bps != down_fee.taker_base_bps:
+    if (
+        up_fee.taker_base_bps != down_fee.taker_base_bps
+        or up_fee.taker_fee_mode != down_fee.taker_fee_mode
+        or up_fee.rate != down_fee.rate
+        or up_fee.exponent != down_fee.exponent
+        or up_fee.schedule_version != down_fee.schedule_version
+        or up_fee.market_category != down_fee.market_category
+    ):
         return None
     return up_fee
 
@@ -3265,6 +3283,8 @@ def _pipeline_payload(state: ShadowMarketState) -> dict[str, object]:
         "official_status": "OFFICIAL_REFERENCE_READY"
         if state.official_reference is not None
         else "OFFICIAL_REFERENCE_UNAVAILABLE",
+        "live_official_stream_ready": state.live_official_stream_ready,
+        "ptb_ready": state.price_to_beat is not None,
         "ptb_status": state.ptb_status,
         "ptb_reason": state.ptb_reason,
         "ptb_value": str(state.price_to_beat.value) if state.price_to_beat is not None else None,
@@ -3495,7 +3515,14 @@ async def run_daemon(
             window_id=evidence_window.window_id,
             code_commit=commit,
         )
-        chainlink = ChainlinkTwapCollector(transport, clock)
+        polybolt_credentials = PolyBoltCredentials.from_env()
+        chainlink_provider_mode = os.environ.get("DIRECTION_ENGINE_CHAINLINK_PROVIDER", "auto")
+        chainlink = ChainlinkTwapCollector(
+            transport,
+            clock,
+            provider_mode=chainlink_provider_mode,
+            polybolt_credentials=polybolt_credentials,
+        )
         binance_hourly = BinanceHourlyOfficialCollector(transport, clock)
         ptb_policy = ReferenceFreshnessPolicy(
             max_source_age=timedelta(seconds=120),
@@ -3721,13 +3748,9 @@ def _checkpoint_valuation_pricing(
         implied_p_up_mid = Decimal("1") - down_mid
     up_fee = state.up_fee_schedule or state.fee_schedule
     down_fee = state.down_fee_schedule or state.fee_schedule
-    fee_mode = (
-        up_fee.taker_fee_mode
-        if up_fee is not None
-        else down_fee.taker_fee_mode
-        if down_fee is not None
-        else None
-    )
+    ref_fee = up_fee or down_fee
+    ref_pricing = up_pricing or down_pricing
+    fee_mode = ref_fee.taker_fee_mode if ref_fee is not None else None
     return {
         "pricing_status": pricing_status,
         "up_best_bid": str(up_bid) if up_bid is not None else None,
@@ -3748,6 +3771,25 @@ def _checkpoint_valuation_pricing(
         ),
         "implied_p_up_mid": str(implied_p_up_mid) if implied_p_up_mid is not None else None,
         "fee_formula_mode": fee_mode,
+        "fee_formula_version": (
+            ref_pricing.fee_formula_version if ref_pricing is not None else None
+        ),
+        "fee_schedule_version": ref_fee.schedule_version if ref_fee is not None else None,
+        "fee_market_category": ref_fee.market_category if ref_fee is not None else None,
+        "fee_rate": str(ref_fee.rate) if ref_fee is not None and ref_fee.rate is not None else None,
+        "fee_exponent": (
+            str(ref_fee.exponent)
+            if ref_fee is not None and ref_fee.exponent is not None
+            else None
+        ),
+        "fee_effective_from": (
+            ref_fee.effective_from.isoformat()
+            if ref_fee is not None and ref_fee.effective_from is not None
+            else None
+        ),
+        "fee_buffer_bps": (
+            str(ref_pricing.fee_buffer_bps) if ref_pricing is not None else None
+        ),
         "up_taker_base_bps": str(up_fee.taker_base_bps) if up_fee is not None else None,
         "down_taker_base_bps": str(down_fee.taker_base_bps) if down_fee is not None else None,
     }

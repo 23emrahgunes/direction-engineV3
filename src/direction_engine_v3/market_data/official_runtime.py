@@ -7,6 +7,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from direction_engine_v3.adapters.chainlink.polybolt import (
+    POLYBOLT_CHANNEL_TWAP,
+    POLYBOLT_WS_URL,
+    PolyBoltConnectionError,
+    PolyBoltCredentials,
+    PolyBoltSequenceTracker,
+    PolyBoltSessionRunner,
+    parse_polybolt_control_frame,
+    parse_polybolt_twap_frame,
+    polybolt_reconnect_decision,
+)
 from direction_engine_v3.adapters.chainlink.rtds import (
     RTDS_HEARTBEAT_SECONDS,
     RTDS_WS_URL,
@@ -61,10 +72,17 @@ class ChainlinkCollectorStatus:
     latest_twap_by_asset: Mapping[str, str]
     last_error: str | None
     per_asset: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    provider_mode: str = "rtds"
+    endpoint_url: str = RTDS_WS_URL
+    sequence_gap_count: int = 0
+    dropped_frame_count: int = 0
+    auth_fatal: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
             "connection": self.connection,
+            "provider_mode": self.provider_mode,
+            "endpoint_url": self.endpoint_url,
             "selected_topic": self.selected_topic,
             "subscription_status": self.subscription_status,
             "last_message_at": self.last_message_at.isoformat()
@@ -78,6 +96,9 @@ class ChainlinkCollectorStatus:
             "parse_success_count": self.parse_success_count,
             "parse_failure_count": self.parse_failure_count,
             "subscription_snapshot_count": self.subscription_snapshot_count,
+            "sequence_gap_count": self.sequence_gap_count,
+            "dropped_frame_count": self.dropped_frame_count,
+            "auth_fatal": self.auth_fatal,
             "history_size_by_asset": dict(self.history_size_by_asset),
             "latest_twap_by_asset": dict(self.latest_twap_by_asset),
             "last_error": self.last_error,
@@ -144,7 +165,7 @@ class _AssetCollectorState:
 
 
 class ChainlinkTwapCollector:
-    """Persistent RTDS 60s-TWAP collector with bounded per-asset history."""
+    """Persistent Chainlink 60s-TWAP collector (PolyBolt v2 + legacy RTDS)."""
 
     def __init__(
         self,
@@ -154,14 +175,34 @@ class ChainlinkTwapCollector:
         assets: Sequence[Asset] = tuple(Asset),
         history_limit: int = 4096,
         retry_policy: RetryPolicy | None = None,
+        provider_mode: str = "auto",
+        polybolt_credentials: PolyBoltCredentials | None = None,
+        polybolt_runner: PolyBoltSessionRunner | None = None,
     ) -> None:
         if history_limit < 1:
             raise ValueError("history_limit must be positive")
+        mode = provider_mode.strip().lower()
+        if mode not in {"auto", "polybolt", "rtds"}:
+            raise ValueError("provider_mode must be 'auto', 'polybolt', or 'rtds'")
         self._transport = transport
         self._clock = clock
         self._assets = tuple(assets)
         if not self._assets or len(set(self._assets)) != len(self._assets):
             raise ValueError("assets must be a non-empty unique sequence")
+        self._polybolt_credentials = polybolt_credentials
+        if mode == "auto":
+            self._provider_mode = (
+                "polybolt"
+                if (polybolt_credentials is not None or polybolt_runner is not None)
+                else "rtds"
+            )
+        else:
+            self._provider_mode = mode
+        self._polybolt_runner = polybolt_runner
+        if self._polybolt_runner is None and self._polybolt_credentials is not None:
+            self._polybolt_runner = PolyBoltSessionRunner(credentials=self._polybolt_credentials)
+        self._seq_tracker = PolyBoltSequenceTracker()
+        self._auth_fatal = False
         self._history: dict[Asset, deque[ChainlinkTwap]] = {
             asset: deque(maxlen=history_limit) for asset in self._assets
         }
@@ -179,8 +220,11 @@ class ChainlinkTwapCollector:
         }
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Run independent bounded RTDS subscriptions until stopped."""
+        """Run official Chainlink 60s TWAP collection via PolyBolt v2 or legacy RTDS."""
 
+        if self._provider_mode == "polybolt":
+            await self._run_polybolt(stop_event)
+            return
         tasks = [
             asyncio.create_task(self._run_asset(asset, stop_event), name=f"chainlink-{asset.value}")
             for asset in self._assets
@@ -193,6 +237,154 @@ class ChainlinkTwapCollector:
                     task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run_polybolt(self, stop_event: asyncio.Event) -> None:
+        if self._polybolt_runner is None:
+            self._subscription_status = "AUTH_MISSING"
+            self._last_error = "POLYBOLT_CREDENTIALS_MISSING"
+            for state in self._asset_state.values():
+                state.subscription_status = "AUTH_MISSING"
+                state.last_error = "POLYBOLT_CREDENTIALS_MISSING"
+            return
+        attempt = 0
+        while not stop_event.is_set():
+            self._seq_tracker.reset()
+            try:
+                for state in self._asset_state.values():
+                    state.connected = True
+                    state.subscription_status = "SUBSCRIBED"
+                self._subscription_status = "SUBSCRIBED"
+                async for raw in self._polybolt_runner.stream_twap_messages(
+                    self._assets, stop_event=stop_event, window_seconds=60
+                ):
+                    if stop_event.is_set():
+                        break
+                    self.handle_polybolt_message(raw)
+                attempt = 0
+            except asyncio.CancelledError:
+                raise
+            except PolyBoltConnectionError as exc:
+                decision = polybolt_reconnect_decision(
+                    exc.close_code, error_code=exc.error_code, attempt=attempt
+                )
+                self._last_error = decision.reason
+                for state in self._asset_state.values():
+                    state.last_error = decision.reason
+                    state.subscription_status = "AUTH_FATAL" if decision.fatal else "ERROR"
+                    state.reconnect_count += 1
+                if decision.fatal:
+                    self._auth_fatal = True
+                    self._subscription_status = "AUTH_FATAL"
+                    return
+                attempt += 1
+                if not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=decision.delay_seconds)
+                    except TimeoutError:
+                        continue
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"[:500]
+                for state in self._asset_state.values():
+                    state.last_error = self._last_error
+                    state.subscription_status = "ERROR"
+                    state.reconnect_count += 1
+                attempt += 1
+                if not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                    except TimeoutError:
+                        continue
+            finally:
+                for state in self._asset_state.values():
+                    state.connected = False
+
+    def handle_polybolt_message(self, raw: object) -> int:
+        """Parse one PolyBolt v2 JSON frame (control or price.crypto.twap data)."""
+
+        try:
+            ctrl = parse_polybolt_control_frame(raw)
+        except MarketDataSchemaError as exc:
+            self._record_parse_failure(None, exc)
+            return 0
+        if ctrl is not None:
+            if ctrl.op == "error":
+                self._last_error = f"POLYBOLT_ERROR:{ctrl.error_code}"
+                if ctrl.fatal:
+                    self._auth_fatal = True
+                    self._subscription_status = "AUTH_FATAL"
+                    for state in self._asset_state.values():
+                        state.subscription_status = "AUTH_FATAL"
+                        state.last_error = self._last_error
+                raise PolyBoltConnectionError(
+                    ctrl.error_message or ctrl.error_code or "PolyBolt error",
+                    error_code=ctrl.error_code,
+                )
+            if ctrl.op == "subscribed":
+                self._subscription_status = "SUBSCRIBED"
+            return 0
+
+        recv_ts = self._clock.utc_now()
+        try:
+            frame = parse_polybolt_twap_frame(
+                raw,
+                window_seconds=60,
+                required_provider="chainlink",
+                recv_ts=recv_ts,
+                normalized_ts=self._clock.utc_now(),
+                recv_monotonic_ns=self._clock.monotonic_ns(),
+            )
+            self._seq_tracker.observe(seq=frame.seq, dropped=frame.dropped)
+        except MarketDataSchemaError as exc:
+            self._record_parse_failure(None, exc)
+            return 0
+
+        if frame.asset not in self._asset_state:
+            return 0
+        state = self._asset_state[frame.asset]
+        if frame.is_snapshot:
+            self._subscription_snapshot_count += 1
+            state.subscription_snapshot_count += 1
+        parsed = 0
+        for twap in frame.twaps:
+            self._record(twap)
+            state.message_count += 1
+            state.parse_success_count += 1
+            state.last_message_at = self._clock.utc_now()
+            state.last_error = None
+            state.last_returned_symbol = frame.symbol
+            state.last_frame_class = "SUBSCRIPTION_SNAPSHOT" if frame.is_snapshot else "LIVE_UPDATE"
+            state.filter_match_count += 1
+            state.last_filter_status = "FILTER_MATCH"
+            parsed += 1
+        if parsed:
+            self._message_count += parsed
+            self._parse_success_count += parsed
+            self._last_message_at = self._clock.utc_now()
+            self._last_error = None
+        return parsed
+
+    def live_stream_ready(
+        self,
+        asset: Asset,
+        *,
+        now: datetime,
+        max_age: timedelta,
+    ) -> bool:
+        """Return True only when a fresh live Chainlink TWAP sample exists (distinct from PTB)."""
+
+        require_utc("now", now)
+        if max_age <= timedelta(0):
+            raise ValueError("max_age must be positive")
+        twap = self._latest.get(asset)
+        if twap is None or twap.lineage.source_ts is None:
+            return False
+        age = now - twap.lineage.source_ts
+        pub_age = now - twap.publisher_ts
+        if age < timedelta(0) or age > max_age:
+            return False
+        if pub_age < timedelta(0) or pub_age > max_age:
+            return False
+        return twap.lineage.recv_ts <= now
 
     async def _run_asset(self, asset: Asset, stop_event: asyncio.Event) -> None:
         state = self._asset_state[asset]
@@ -381,9 +573,10 @@ class ChainlinkTwapCollector:
             if state.last_source_timestamp is not None
         ]
         errors = [state.last_error for state in self._asset_state.values() if state.last_error]
+        is_polybolt = self._provider_mode == "polybolt"
         return ChainlinkCollectorStatus(
             connection="connected" if connected_count else "disconnected",
-            selected_topic="crypto_prices_twap_sixty",
+            selected_topic=POLYBOLT_CHANNEL_TWAP if is_polybolt else "crypto_prices_twap_sixty",
             subscription_status=aggregate_subscription,
             last_message_at=self._last_message_at,
             last_source_timestamp=max(source_timestamps) if source_timestamps else None,
@@ -400,6 +593,11 @@ class ChainlinkTwapCollector:
             },
             last_error=errors[-1] if errors else self._last_error,
             per_asset=per_asset,
+            provider_mode=self._provider_mode,
+            endpoint_url=POLYBOLT_WS_URL if is_polybolt else RTDS_WS_URL,
+            sequence_gap_count=self._seq_tracker.gap_count,
+            dropped_frame_count=self._seq_tracker.dropped_total,
+            auth_fatal=self._auth_fatal,
         )
 
     def _record(self, twap: ChainlinkTwap) -> None:
@@ -672,8 +870,21 @@ class OfficialPriceToBeatService:
             )
         return self._establish(discovery, identity, reference, observed_at=observed_at)
 
+    def live_stream_ready(self, asset: Asset, *, observed_at: datetime) -> bool:
+        """Return True iff the live official Chainlink stream is fresh (distinct from PTB)."""
+
+        return self._chainlink.live_stream_ready(
+            asset,
+            now=observed_at,
+            max_age=self._policy.max_source_age,
+        )
+
     def _short_unavailable_reason(self, asset: Asset) -> str:
         status = self._chainlink.status()
+        if status.auth_fatal or status.subscription_status == "AUTH_FATAL":
+            return "CHAINLINK_AUTH_FATAL"
+        if status.subscription_status == "AUTH_MISSING":
+            return "CHAINLINK_AUTH_MISSING"
         if status.message_count == 0:
             if status.last_error:
                 return "CHAINLINK_SOCKET_UNAVAILABLE"

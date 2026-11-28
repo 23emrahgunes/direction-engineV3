@@ -349,7 +349,8 @@ def test_directional_v2_features_compute_twap_lock_and_analytical_binary_fair_pr
 
 
 def test_parse_fee_rate_dynamic_crypto_curve_corrects_taker_fee_distortion() -> None:
-    fee_dynamic = parse_fee_rate(
+    # NOW is 2026-10-10 -> post-2026-04-28 Polymarket CLOB V2 crypto curve: 0.072 * p * (1 - p)
+    fee_v2 = parse_fee_rate(
         {"base_fee": 1000},
         condition_id="cond-sol-5m",
         token_id="tok-up",
@@ -359,17 +360,39 @@ def test_parse_fee_rate_dynamic_crypto_curve_corrects_taker_fee_distortion() -> 
         recv_monotonic_ns=10,
         dynamic_crypto_curve=True,
     )
-    assert fee_dynamic.taker_fee_mode == "dynamic"
-    assert fee_dynamic.rate == Decimal("0.25")
-    assert fee_dynamic.exponent == Decimal("2")
+    assert fee_v2.taker_fee_mode == "dynamic"
+    assert fee_v2.rate == Decimal("0.072")
+    assert fee_v2.exponent == Decimal("1")
+    assert fee_v2.schedule_version == "polymarket-clob-v2-crypto-2026-04-28"
     q_50 = quote_fee(
-        fee_dynamic, quantity=Decimal("10"), price=Decimal("0.50"), role=LiquidityRole.TAKER
+        fee_v2, quantity=Decimal("10"), price=Decimal("0.50"), role=LiquidityRole.TAKER
     )
     q_85 = quote_fee(
-        fee_dynamic, quantity=Decimal("10"), price=Decimal("0.85"), role=LiquidityRole.TAKER
+        fee_v2, quantity=Decimal("10"), price=Decimal("0.85"), role=LiquidityRole.TAKER
     )
-    assert q_50.fee_usdc == Decimal("0.15625")
-    assert q_85.fee_usdc == Decimal("0.04064")
+    # 10 * 0.072 * 0.50 * 0.50 = 0.18000; 10 * 0.072 * 0.85 * 0.15 = 0.09180
+    assert q_50.fee_usdc == Decimal("0.18000")
+    assert q_85.fee_usdc == Decimal("0.09180")
+
+    # Pre-2026-04-28 historical replay uses V1 crypto curve: 0.25 * (p * (1 - p))^2
+    pre_v2 = datetime(2026, 3, 15, 12, 0, tzinfo=UTC)
+    fee_v1 = parse_fee_rate(
+        {"base_fee": 1000},
+        condition_id="cond-sol-5m",
+        token_id="tok-up",
+        expected_token_id="tok-up",
+        recv_ts=pre_v2,
+        normalized_ts=pre_v2,
+        recv_monotonic_ns=10,
+        dynamic_crypto_curve=True,
+        effective_at=pre_v2,
+    )
+    assert fee_v1.rate == Decimal("0.25")
+    assert fee_v1.exponent == Decimal("2")
+    q_50_v1 = quote_fee(
+        fee_v1, quantity=Decimal("10"), price=Decimal("0.50"), role=LiquidityRole.TAKER
+    )
+    assert q_50_v1.fee_usdc == Decimal("0.15625")
 
 
 def test_checkpoint_persists_two_sided_valuation_pricing_and_5m_priority_labeling(

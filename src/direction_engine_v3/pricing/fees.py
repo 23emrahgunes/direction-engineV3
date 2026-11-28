@@ -77,4 +77,9 @@ def quote_fee(
         price=price,
         fee_usdc=fee,
         schedule_lineage=schedule.lineage,
+        taker_fee_mode=schedule.taker_fee_mode,
+        taker_base_bps=schedule.taker_base_bps,
+        rate=schedule.rate,
+        exponent=schedule.exponent,
+        schedule_version=schedule.schedule_version,
     )

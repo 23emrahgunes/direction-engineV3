@@ -47,6 +47,11 @@ class FeeQuote:
     price: Decimal
     fee_usdc: Decimal
     schedule_lineage: EventLineage
+    taker_fee_mode: str | None = None
+    taker_base_bps: Decimal | None = None
+    rate: Decimal | None = None
+    exponent: Decimal | None = None
+    schedule_version: str | None = None
 
     def __post_init__(self) -> None:
         require_text("condition_id", self.condition_id)
@@ -100,6 +105,15 @@ class DepthSimulation:
     all_in_cost_per_share: Decimal | None
     net_proceeds_per_share: Decimal | None
     simulated_at: datetime
+    fee_formula_version: str | None = None
+    fee_schedule_version: str | None = None
+    taker_fee_mode: str | None = None
+    taker_base_bps: Decimal | None = None
+    fee_rate: Decimal | None = None
+    fee_exponent: Decimal | None = None
+    maker_base_bps: Decimal | None = None
+    fee_buffer_bps: Decimal | None = None
+    fee_schedule_recv_ts: datetime | None = None
 
     def __post_init__(self) -> None:
         require_text("condition_id", self.condition_id)

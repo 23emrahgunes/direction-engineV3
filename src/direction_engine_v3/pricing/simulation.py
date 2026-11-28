@@ -13,6 +13,7 @@ from direction_engine_v3.pricing.contracts import (
     PricingPolicy,
 )
 from direction_engine_v3.pricing.fees import (
+    FEE_FORMULA_VERSION,
     PricingUnavailableError,
     quote_fee,
     require_fee_schedule,
@@ -108,6 +109,15 @@ def simulate_depth(
         all_in_cost_per_share=all_in,
         net_proceeds_per_share=net_proceeds,
         simulated_at=observed_at,
+        fee_formula_version=FEE_FORMULA_VERSION,
+        fee_schedule_version=fee_schedule.schedule_version,
+        taker_fee_mode=fee_schedule.taker_fee_mode,
+        taker_base_bps=fee_schedule.taker_base_bps,
+        fee_rate=fee_schedule.rate,
+        fee_exponent=fee_schedule.exponent,
+        maker_base_bps=fee_schedule.maker_base_bps,
+        fee_buffer_bps=policy.fee_buffer_bps,
+        fee_schedule_recv_ts=fee_schedule.lineage.recv_ts,
     )
 
 
