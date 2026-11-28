@@ -289,6 +289,24 @@ class ChainlinkTwapCollector:
             return None
         return best
 
+    def recent_history(
+        self,
+        asset: Asset,
+        *,
+        since: datetime,
+        until: datetime,
+    ) -> tuple[ChainlinkTwap, ...]:
+        """Return bounded in-memory Chainlink 60s TWAP samples within [since, until]."""
+
+        require_utc("since", since)
+        require_utc("until", until)
+        if until < since:
+            raise ValueError("until must not precede since")
+        history = self._history.get(asset)
+        if not history:
+            return ()
+        return tuple(item for item in history if since <= item.publisher_ts <= until)
+
     def status(self) -> ChainlinkCollectorStatus:
         per_asset = {
             asset.value: {
@@ -520,6 +538,35 @@ class OfficialPriceToBeatService:
 
     def binance_hourly_status(self) -> BinanceHourlyCollectorStatus:
         return self._binance_hourly.status()
+
+    def latest_official_reference(
+        self,
+        discovery: MarketDiscovery,
+        *,
+        observed_at: datetime,
+    ) -> OfficialReference | None:
+        """Return the current live Chainlink 60s TWAP OfficialReference for 5m/15m markets."""
+
+        require_utc("observed_at", observed_at)
+        market = discovery.market
+        if market.horizon is Horizon.ONE_HOUR:
+            return None
+        twap = self._chainlink._latest.get(market.asset)
+        if twap is None:
+            return None
+        age = observed_at - twap.publisher_ts
+        if age < timedelta(0) or age > self._policy.max_source_age:
+            return None
+        try:
+            return official_reference_from_chainlink_twap(
+                market,
+                twap,
+                recv_ts=twap.lineage.recv_ts,
+                normalized_ts=twap.lineage.normalized_ts,
+                is_price_to_beat=False,
+            )
+        except ReferenceUnavailableError:
+            return None
 
     def _establish_short(
         self,

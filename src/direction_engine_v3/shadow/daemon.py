@@ -69,7 +69,11 @@ from direction_engine_v3.execution import (
     build_directional_paper_plan,
     build_structural_buy_merge_paper_plan,
 )
-from direction_engine_v3.features import ExternalTemporalState, build_directional_features
+from direction_engine_v3.features import (
+    DIRECTIONAL_FEATURE_SCHEMA_V2,
+    ExternalTemporalState,
+    build_directional_features,
+)
 from direction_engine_v3.market_data import (
     SUPPORTED_MARKET_BUCKETS,
     CryptoTopOfBook,
@@ -86,6 +90,10 @@ from direction_engine_v3.market_data import (
     SystemClock,
     epoch_slug,
     window_containing,
+)
+from direction_engine_v3.market_data.binance_runtime import (
+    BinanceAssetSnapshot,
+    BinanceExternalCollector,
 )
 from direction_engine_v3.market_data.official_runtime import (
     BinanceHourlyOfficialCollector,
@@ -175,11 +183,12 @@ _PAPER_RECENT_MIN_WIN_RATE = Decimal("0.35")
 _PAPER_RECENT_MAX_LOSS_USDC = Decimal("-5.00")
 _PAPER_POOR_PERFORMANCE_REDUCED_STAKE_USDC = Decimal("0.75")
 _PAPER_SETTLEMENT_SCAN_TIMEOUT_SECONDS = 20.0
+_SETTLEMENT_AND_REPORT_INTERVAL_SECONDS = 30.0
 _BUCKET_COLLECTION_TIMEOUT_SECONDS = 75.0
 _PAPER_MODEL_MAX_TRAINING_RECORDS_PER_BUCKET = 2_000
-_DIRECTIONAL_CHECKPOINT_TARGETS_SECONDS = (120, 90, 60, 45)
+_DIRECTIONAL_CHECKPOINT_TARGETS_SECONDS = (120, 90, 60, 45, 30)
 _DIRECTIONAL_CHECKPOINT_TOLERANCE_SECONDS = 10
-_DIRECTIONAL_FEATURE_SCHEMA_VERSION = "v3.15.3-directional-official-ptb"
+_DIRECTIONAL_FEATURE_SCHEMA_VERSION = DIRECTIONAL_FEATURE_SCHEMA_V2
 _DIRECTIONAL_TEMPORAL_COMPARATOR_VERSION = "P2.1_TEMPORAL_COMPARATOR_V1"
 _ASSET_NAME = {
     Asset.BTC: "bitcoin",
@@ -291,12 +300,23 @@ class PublicShadowDataClient:
         official_ptb: OfficialPriceToBeatService | None = None,
         feature_state: ExternalTemporalState | None = None,
         diagnostic_feature_state: ExternalTemporalState | None = None,
+        binance_collector: BinanceExternalCollector | None = None,
     ) -> None:
         self._transport = transport
         self._clock = clock
         self._official_ptb = official_ptb
         self._feature_state = feature_state
         self._diagnostic_feature_state = diagnostic_feature_state
+        self._binance_collector = binance_collector
+        self._cycle_binance_snapshots: dict[Asset, BinanceAssetSnapshot] = {}
+
+    async def prepare_cycle(self, *, now: datetime) -> None:
+        """Collect Binance Spot/Perp snapshots once per asset (shared across 5m/15m/1h)."""
+
+        if self._binance_collector is None:
+            self._cycle_binance_snapshots = {}
+            return
+        self._cycle_binance_snapshots = await self._binance_collector.collect_all_assets(now=now)
 
     async def collect_bucket(self, bucket: MarketBucket, *, now: datetime) -> ShadowMarketState:
         window = window_containing(bucket, now)
@@ -417,65 +437,85 @@ class PublicShadowDataClient:
                     raw_down_fee, discovery, OutcomeSide.DOWN
                 ),
             )
-        raw_depth = await self._stage(
-            stages,
-            "BINANCE_DEPTH_FETCH",
-            bucket,
-            slug=slug,
-            discovery=discovery,
-            operation=lambda: self._transport.get_json(
-                _BINANCE_DEPTH_URL,
-                params={"symbol": f"{discovery.market.asset.value}USDT", "limit": "5"},
-            ),
-        )
         external_book = None
         proxy = None
-        if raw_depth is not None:
-            depth_observation = self._stage_sync(
+        shared_binance = self._cycle_binance_snapshots.get(bucket.asset)
+        if shared_binance is not None:
+            external_book = shared_binance.top_of_book
+            proxy = shared_binance.proxy_reference_for_market(discovery.market.market_id)
+            stage_status = "PASS" if proxy is not None else "FAIL"
+            stages.append(
+                _stage_record(
+                    "BINANCE_ASSET_SHARED",
+                    stage_status,
+                    shared_binance.observed_at,
+                    reason=(
+                        f"BINANCE_SHARED_{shared_binance.source_mode}"
+                        if proxy is not None
+                        else f"BINANCE_SHARED_UNAVAILABLE:{shared_binance.error or 'NO_BOOK'}"
+                    ),
+                )
+            )
+        else:
+            raw_depth = await self._stage(
                 stages,
-                "BINANCE_DEPTH_PARSE",
+                "BINANCE_DEPTH_FETCH",
                 bucket,
                 slug=slug,
                 discovery=discovery,
-                operation=lambda: self._parse_proxy_depth(discovery.market, raw_depth),
+                operation=lambda: self._transport.get_json(
+                    _BINANCE_DEPTH_URL,
+                    params={"symbol": f"{discovery.market.asset.value}USDT", "limit": "5"},
+                ),
             )
-            if depth_observation is not None:
-                proxy, external_book = depth_observation
-        raw_trade = await self._stage(
-            stages,
-            "BINANCE_TRADE_FETCH",
-            bucket,
-            slug=slug,
-            discovery=discovery,
-            operation=lambda: self._transport.get_json(
-                _BINANCE_TRADES_URL,
-                params={"symbol": f"{discovery.market.asset.value}USDT", "limit": "1"},
-            ),
-        )
-        external_trade = None
-        if raw_trade is not None:
-            external_trade = self._stage_sync(
+            if raw_depth is not None:
+                depth_observation = self._stage_sync(
+                    stages,
+                    "BINANCE_DEPTH_PARSE",
+                    bucket,
+                    slug=slug,
+                    discovery=discovery,
+                    operation=lambda: self._parse_proxy_depth(discovery.market, raw_depth),
+                )
+                if depth_observation is not None:
+                    proxy, external_book = depth_observation
+            raw_trade = await self._stage(
                 stages,
-                "BINANCE_TRADE_PARSE",
+                "BINANCE_TRADE_FETCH",
                 bucket,
                 slug=slug,
                 discovery=discovery,
-                operation=lambda: self._parse_latest_trade(discovery.market, raw_trade),
+                operation=lambda: self._transport.get_json(
+                    _BINANCE_TRADES_URL,
+                    params={"symbol": f"{discovery.market.asset.value}USDT", "limit": "100"},
+                ),
             )
-        if proxy is not None and external_book is not None and self._feature_state is not None:
-            self._feature_state.add_reference(proxy)
-            self._feature_state.add_book(external_book)
-            if external_trade is not None:
-                self._feature_state.add_trade(external_trade)
-        if (
-            proxy is not None
-            and external_book is not None
-            and self._diagnostic_feature_state is not None
-        ):
-            self._diagnostic_feature_state.add_reference(proxy)
-            self._diagnostic_feature_state.add_book(external_book)
-            if external_trade is not None:
-                self._diagnostic_feature_state.add_trade(external_trade)
+            external_trades: tuple[CryptoTrade, ...] = ()
+            if raw_trade is not None:
+                parsed_trades = self._stage_sync(
+                    stages,
+                    "BINANCE_TRADE_PARSE",
+                    bucket,
+                    slug=slug,
+                    discovery=discovery,
+                    operation=lambda: self._parse_rest_trades(discovery.market, raw_trade),
+                )
+                if parsed_trades is not None:
+                    external_trades = parsed_trades
+            if proxy is not None and external_book is not None and self._feature_state is not None:
+                self._feature_state.add_reference(proxy)
+                self._feature_state.add_book(external_book)
+                for trade_item in external_trades:
+                    self._feature_state.add_trade(trade_item)
+            if (
+                proxy is not None
+                and external_book is not None
+                and self._diagnostic_feature_state is not None
+            ):
+                self._diagnostic_feature_state.add_reference(proxy)
+                self._diagnostic_feature_state.add_book(external_book)
+                for trade_item in external_trades:
+                    self._diagnostic_feature_state.add_trade(trade_item)
         evaluation_at = self._clock.utc_now()
         market_lifecycle_reason = _market_lifecycle_reason(discovery.market, evaluation_at)
         if market_lifecycle_reason is not None:
@@ -526,6 +566,7 @@ class PublicShadowDataClient:
                     proxy,
                     ptb_resolution.price_to_beat,
                     observed_at=evaluation_at,
+                    official_reference=ptb_resolution.official_reference,
                 ),
             )
             if feature_result is not None:
@@ -539,6 +580,7 @@ class PublicShadowDataClient:
                     legacy_features=features,
                     legacy_status=feature_status,
                     legacy_diagnostics=feature_diagnostics,
+                    official_reference=ptb_resolution.official_reference,
                 )
             )
         else:
@@ -726,6 +768,8 @@ class PublicShadowDataClient:
             recv_ts=self._clock.utc_now(),
             normalized_ts=self._clock.utc_now(),
             recv_monotonic_ns=self._clock.monotonic_ns(),
+            dynamic_crypto_curve=discovery.market.horizon
+            in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES},
         )
 
     def _parse_proxy_depth(
@@ -763,17 +807,29 @@ class PublicShadowDataClient:
         return proxy, top
 
     def _parse_latest_trade(self, market: Market, raw: object) -> CryptoTrade | None:
+        trades = self._parse_rest_trades(market, raw)
+        return trades[-1] if trades else None
+
+    def _parse_rest_trades(self, market: Market, raw: object) -> tuple[CryptoTrade, ...]:
         rows = _sequence(raw, "Binance aggregate trades")
         if not rows:
-            return None
-        row = _object(rows[-1], "Binance aggregate trade")
-        return parse_rest_aggregate_trade(
-            row,
-            asset=market.asset,
-            recv_ts=self._clock.utc_now(),
-            normalized_ts=self._clock.utc_now(),
-            recv_monotonic_ns=self._clock.monotonic_ns(),
-        )
+            return ()
+        recv_ts = self._clock.utc_now()
+        normalized_ts = self._clock.utc_now()
+        mono = self._clock.monotonic_ns()
+        parsed: list[CryptoTrade] = []
+        for item in rows:
+            row = _object(item, "Binance aggregate trade")
+            parsed.append(
+                parse_rest_aggregate_trade(
+                    row,
+                    asset=market.asset,
+                    recv_ts=recv_ts,
+                    normalized_ts=normalized_ts,
+                    recv_monotonic_ns=mono,
+                )
+            )
+        return tuple(parsed)
 
     async def _resolve_ptb(
         self,
@@ -785,6 +841,23 @@ class PublicShadowDataClient:
             return PriceToBeatResolution(None, None, "PTB_UNAVAILABLE", "OFFICIAL_SERVICE_ABSENT")
         return await self._official_ptb.resolve(discovery, observed_at=observed_at)
 
+    def _live_official_reference(
+        self,
+        discovery: MarketDiscovery,
+        *,
+        observed_at: datetime,
+        fallback: OfficialReference | None = None,
+    ) -> OfficialReference | None:
+        if self._official_ptb is not None:
+            latest_fn = getattr(self._official_ptb, "latest_official_reference", None)
+            if callable(latest_fn):
+                live = latest_fn(discovery, observed_at=observed_at)
+                if isinstance(live, OfficialReference):
+                    return live
+        if fallback is not None and not fallback.is_price_to_beat:
+            return fallback
+        return None
+
     def _build_directional_features(
         self,
         discovery: MarketDiscovery,
@@ -792,6 +865,7 @@ class PublicShadowDataClient:
         price_to_beat: PriceToBeatRecord | None,
         *,
         observed_at: datetime,
+        official_reference: OfficialReference | None = None,
     ) -> tuple[FeatureVector | None, str, Mapping[str, object] | None]:
         if price_to_beat is None:
             return None, "OFFICIAL_PTB_UNAVAILABLE", None
@@ -804,6 +878,9 @@ class PublicShadowDataClient:
         )
         if result.snapshot is None:
             return None, result.reason, result.diagnostics
+        live_official = self._live_official_reference(
+            discovery, observed_at=observed_at, fallback=official_reference
+        )
         return (
             build_directional_features(
                 discovery.market,
@@ -811,6 +888,7 @@ class PublicShadowDataClient:
                 result.snapshot,
                 generated_at=observed_at,
                 feature_set_version=_DIRECTIONAL_FEATURE_SCHEMA_VERSION,
+                official_reference=live_official,
             ),
             result.reason,
             result.diagnostics,
@@ -826,6 +904,7 @@ class PublicShadowDataClient:
         legacy_features: FeatureVector | None,
         legacy_status: str,
         legacy_diagnostics: Mapping[str, object] | None,
+        official_reference: OfficialReference | None = None,
     ) -> tuple[FeatureVector | None, Mapping[str, object] | None]:
         if self._diagnostic_feature_state is None:
             return None, None
@@ -843,18 +922,22 @@ class PublicShadowDataClient:
             diagnostic_status = result.reason
             diagnostic_diagnostics = result.diagnostics
             if result.snapshot is not None:
+                live_official = self._live_official_reference(
+                    discovery, observed_at=observed_at, fallback=official_reference
+                )
                 diagnostic_features = build_directional_features(
                     discovery.market,
                     price_to_beat,
                     result.snapshot,
                     generated_at=observed_at,
                     feature_set_version=_DIRECTIONAL_FEATURE_SCHEMA_VERSION,
+                    official_reference=live_official,
                 )
         return diagnostic_features, {
             "version": _DIRECTIONAL_TEMPORAL_COMPARATOR_VERSION,
             "production_feature_schema_version": _DIRECTIONAL_FEATURE_SCHEMA_VERSION,
             "diagnostic_feature_schema_version": _DIRECTIONAL_TEMPORAL_COMPARATOR_VERSION,
-            "production_semantics": "legacy_append_all",
+            "production_semantics": "source_identity_dedup",
             "diagnostic_semantics": "source_identity_dedup",
             "same_evaluation_timestamp": True,
             "counterfactual_execution": False,
@@ -882,10 +965,13 @@ class ShadowDaemon:
         directional_corpus_repository: SQLiteDirectionalCorpusRepository | None = None,
         settlement_service: PaperSettlementService | None = None,
         clock: SystemClock | None = None,
-        poll_seconds: float = 30.0,
+        poll_seconds: float = 5.0,
+        settlement_interval_seconds: float = 0.0,
     ) -> None:
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be positive")
+        if settlement_interval_seconds < 0:
+            raise ValueError("settlement_interval_seconds must be non-negative")
         self._data_client = data_client
         self._paper_repository = paper_repository
         self._shadow_repository = shadow_repository
@@ -895,6 +981,9 @@ class ShadowDaemon:
         self._settlement_service = settlement_service
         self._clock = clock or SystemClock()
         self._poll_seconds = poll_seconds
+        self._settlement_interval_seconds = settlement_interval_seconds
+        self._last_settlement_at: datetime | None = None
+        self._last_report_at: datetime | None = None
         model_registry_started_monotonic = self._clock.monotonic_ns()
         _shadow_runtime_log(
             "PAPER_MODEL_REGISTRY_LOAD_START",
@@ -931,7 +1020,14 @@ class ShadowDaemon:
             cycle_started_at=cycle_started_at.isoformat(),
         )
         settlement_payload: dict[str, object] = {}
-        if self._settlement_service is not None:
+        settlement_due = (
+            self._settlement_interval_seconds <= 0
+            or self._last_settlement_at is None
+            or (cycle_started_at - self._last_settlement_at).total_seconds()
+            >= self._settlement_interval_seconds
+        )
+        if self._settlement_service is not None and settlement_due:
+            self._last_settlement_at = cycle_started_at
             settlement_started_monotonic = self._clock.monotonic_ns()
             _shadow_runtime_log(
                 "PAPER_SETTLEMENT_SCAN_START",
@@ -985,6 +1081,9 @@ class ShadowDaemon:
                 appended=settlement_appended,
             )
         market_selection_at = self._clock.utc_now()
+        prepare_cycle = getattr(self._data_client, "prepare_cycle", None)
+        if callable(prepare_cycle):
+            await prepare_cycle(now=market_selection_at)
         bucket_started_monotonic = self._clock.monotonic_ns()
         _shadow_runtime_log(
             "BUCKET_COLLECTION_START",
@@ -1090,12 +1189,20 @@ class ShadowDaemon:
             window_id=self._evidence_window.window_id,
             appended=cycle_appended,
         )
-        write_reports(
-            build_shadow_summary(
-                evidence_window=self._evidence_window, generated_at=completed_at
-            ),
-            self._report_dir,
+        report_due = (
+            self._settlement_interval_seconds <= 0
+            or self._last_report_at is None
+            or (completed_at - self._last_report_at).total_seconds()
+            >= self._settlement_interval_seconds
         )
+        if report_due:
+            self._last_report_at = completed_at
+            write_reports(
+                build_shadow_summary(
+                    evidence_window=self._evidence_window, generated_at=completed_at
+                ),
+                self._report_dir,
+            )
         _shadow_runtime_log(
             "REAL_SHADOW_CYCLE_DONE",
             cycle_id=cycle_id,
@@ -1429,6 +1536,9 @@ class ShadowDaemon:
             cycle_id=cycle_id,
             reason=assessment.reason,
             model_status=model_status,
+            up_pricing=up_pricing,
+            down_pricing=down_pricing,
+            pricing_status=pricing_status,
         )
         self._save_sol5m_prospective_evidence(
             state,
@@ -2084,10 +2194,19 @@ class ShadowDaemon:
         cycle_id: str,
         reason: str,
         model_status: ShadowBucketModelStatus,
+        up_pricing: DepthSimulation | None = None,
+        down_pricing: DepthSimulation | None = None,
+        pricing_status: str | None = None,
     ) -> None:
         if self._directional_corpus_repository is None or state.discovery is None:
             return
         market = state.discovery.market
+        valuation_pricing = _checkpoint_valuation_pricing(
+            state,
+            up_pricing=up_pricing,
+            down_pricing=down_pricing,
+            pricing_status=pricing_status,
+        )
         self._directional_corpus_repository.save_pre_outcome(
             record_id=(
                 f"{cycle_id}:directional-corpus:{state.bucket.asset.value}:"
@@ -2106,18 +2225,24 @@ class ShadowDaemon:
                 "book_ready": state.up_book is not None and state.down_book is not None,
                 "feature_vector": _feature_vector_payload(state.directional_features),
                 "price_to_beat": _price_to_beat_payload(state.price_to_beat),
+                "valuation_pricing": valuation_pricing,
                 "directional_reason": reason,
                 "model_state": model_status.state.value,
                 "label": _PAPER_LABEL,
             },
         )
-        self._save_directional_checkpoint_observation(state, cycle_id=cycle_id)
+        self._save_directional_checkpoint_observation(
+            state,
+            cycle_id=cycle_id,
+            valuation_pricing=valuation_pricing,
+        )
 
     def _save_directional_checkpoint_observation(
         self,
         state: ShadowMarketState,
         *,
         cycle_id: str,
+        valuation_pricing: Mapping[str, object] | None = None,
     ) -> None:
         if (
             self._directional_corpus_repository is None
@@ -2140,6 +2265,13 @@ class ShadowDaemon:
         if target is None:
             return
         feature_schema_version = state.directional_features.feature_set_version
+        effective_valuation = (
+            dict(valuation_pricing)
+            if valuation_pricing is not None
+            else _checkpoint_valuation_pricing(
+                state, up_pricing=None, down_pricing=None, pricing_status=None
+            )
+        )
         self._directional_corpus_repository.save_checkpoint_observation(
             checkpoint_id=(
                 f"{cycle_id}:directional-checkpoint:{state.bucket.asset.value}:"
@@ -2162,6 +2294,7 @@ class ShadowDaemon:
                 "actual_tte_seconds": actual_tte_seconds,
                 "feature_vector": _feature_vector_payload(state.directional_features),
                 "price_to_beat": _price_to_beat_payload(state.price_to_beat),
+                "valuation_pricing": effective_valuation,
                 "official_reference_ready": state.official_reference is not None,
                 "proxy_reference_ready": state.proxy_reference is not None,
                 "book_ready": state.up_book is not None and state.down_book is not None,
@@ -3236,19 +3369,29 @@ async def run_daemon(
             binance_hourly=binance_hourly,
             policy=ptb_policy,
         )
-        feature_state = ExternalTemporalState(max_age=timedelta(seconds=120), minimum_points=3)
-        diagnostic_feature_state = ExternalTemporalState(
-            max_age=timedelta(seconds=120),
+        feature_state = ExternalTemporalState(
+            max_age=timedelta(seconds=180),
             minimum_points=3,
             deduplicate_source_identities=True,
+        )
+        diagnostic_feature_state = ExternalTemporalState(
+            max_age=timedelta(seconds=180),
+            minimum_points=3,
+            deduplicate_source_identities=True,
+        )
+        binance_collector = BinanceExternalCollector(
+            transport,
+            clock,
+            feature_state=feature_state,
+            diagnostic_feature_state=diagnostic_feature_state,
         )
         settlement_service = PaperSettlementService(
             paper_repository=paper,
             corpus_repository=directional_corpus,
             resolver=GammaOfficialSettlementResolver(transport, clock),
             clock=clock,
-            max_trades_per_pass=1,
-            max_corpus_label_conditions_per_pass=1,
+            max_trades_per_pass=5,
+            max_corpus_label_conditions_per_pass=15,
         )
         data_client = PublicShadowDataClient(
             transport,
@@ -3256,6 +3399,7 @@ async def run_daemon(
             official_ptb=official_ptb,
             feature_state=feature_state,
             diagnostic_feature_state=diagnostic_feature_state,
+            binance_collector=binance_collector,
         )
         _shadow_runtime_log(
             "SHADOW_DAEMON_CONSTRUCT_START",
@@ -3272,6 +3416,7 @@ async def run_daemon(
             settlement_service=settlement_service,
             clock=clock,
             poll_seconds=poll_seconds,
+            settlement_interval_seconds=_SETTLEMENT_AND_REPORT_INTERVAL_SECONDS,
         )
         _shadow_runtime_log(
             "SHADOW_DAEMON_CONSTRUCT_DONE",
@@ -3293,6 +3438,9 @@ async def run_daemon(
                 collector_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await collector_task
+        binance_task = asyncio.create_task(
+            binance_collector.run(collector_stop), name="binance-external-collector"
+        )
         stop = asyncio.Event()
         scheduler = PTBBoundaryScheduler(
             discovery_client=data_client,
@@ -3341,12 +3489,15 @@ async def run_daemon(
             await scheduler.cancel()
             collector_stop.set()
             collector_task.cancel()
+            binance_task.cancel()
             for task in (daemon_task, scheduler_task):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(daemon_task, scheduler_task, return_exceptions=True)
             with suppress(asyncio.CancelledError):
                 await collector_task
+            with suppress(asyncio.CancelledError):
+                await binance_task
     return None
 
 
@@ -3361,7 +3512,7 @@ def main() -> None:
     parser.add_argument("--aws-arn", required=True)
     parser.add_argument("--commit", default=os.environ.get("GIT_COMMIT", "unknown"))
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--poll-seconds", type=float, default=30.0)
+    parser.add_argument("--poll-seconds", type=float, default=5.0)
     args = parser.parse_args()
     result = asyncio.run(
         run_daemon(
@@ -3377,6 +3528,70 @@ def main() -> None:
     )
     if result is not None:
         print(json.dumps(result.as_dict(), sort_keys=True))
+
+
+def _checkpoint_valuation_pricing(
+    state: ShadowMarketState,
+    *,
+    up_pricing: DepthSimulation | None,
+    down_pricing: DepthSimulation | None,
+    pricing_status: str | None,
+) -> dict[str, object]:
+    """Capture checkpoint-time two-sided CLOB valuation metadata separately from features."""
+
+    up_bid = state.up_book.bids[0].price if state.up_book and state.up_book.bids else None
+    up_ask = state.up_book.asks[0].price if state.up_book and state.up_book.asks else None
+    down_bid = state.down_book.bids[0].price if state.down_book and state.down_book.bids else None
+    down_ask = state.down_book.asks[0].price if state.down_book and state.down_book.asks else None
+    up_mid = (up_bid + up_ask) / Decimal("2") if up_bid is not None and up_ask is not None else None
+    down_mid = (
+        (down_bid + down_ask) / Decimal("2")
+        if down_bid is not None and down_ask is not None
+        else None
+    )
+    up_spread = up_ask - up_bid if up_bid is not None and up_ask is not None else None
+    down_spread = down_ask - down_bid if down_bid is not None and down_ask is not None else None
+    implied_p_up_mid: Decimal | None = None
+    if up_mid is not None and down_mid is not None:
+        total_mid = up_mid + down_mid
+        if total_mid > Decimal("0"):
+            implied_p_up_mid = up_mid / total_mid
+    elif up_mid is not None:
+        implied_p_up_mid = up_mid
+    elif down_mid is not None:
+        implied_p_up_mid = Decimal("1") - down_mid
+    up_fee = state.up_fee_schedule or state.fee_schedule
+    down_fee = state.down_fee_schedule or state.fee_schedule
+    fee_mode = (
+        up_fee.taker_fee_mode
+        if up_fee is not None
+        else down_fee.taker_fee_mode
+        if down_fee is not None
+        else None
+    )
+    return {
+        "pricing_status": pricing_status,
+        "up_best_bid": str(up_bid) if up_bid is not None else None,
+        "up_best_ask": str(up_ask) if up_ask is not None else None,
+        "up_mid": str(up_mid) if up_mid is not None else None,
+        "up_all_in_cost": _pricing_cost_payload(up_pricing),
+        "up_spread": str(up_spread) if up_spread is not None else None,
+        "up_executable_depth": (
+            str(up_pricing.executable_depth) if up_pricing is not None else None
+        ),
+        "down_best_bid": str(down_bid) if down_bid is not None else None,
+        "down_best_ask": str(down_ask) if down_ask is not None else None,
+        "down_mid": str(down_mid) if down_mid is not None else None,
+        "down_all_in_cost": _pricing_cost_payload(down_pricing),
+        "down_spread": str(down_spread) if down_spread is not None else None,
+        "down_executable_depth": (
+            str(down_pricing.executable_depth) if down_pricing is not None else None
+        ),
+        "implied_p_up_mid": str(implied_p_up_mid) if implied_p_up_mid is not None else None,
+        "fee_formula_mode": fee_mode,
+        "up_taker_base_bps": str(up_fee.taker_base_bps) if up_fee is not None else None,
+        "down_taker_base_bps": str(down_fee.taker_base_bps) if down_fee is not None else None,
+    }
 
 
 def _risk_decision(

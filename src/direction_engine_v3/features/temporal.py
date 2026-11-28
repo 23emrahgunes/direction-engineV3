@@ -1,5 +1,6 @@
 """Bounded external temporal state for Directional Edge features."""
 
+import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -7,12 +8,15 @@ from decimal import Decimal
 from itertools import pairwise
 
 from direction_engine_v3.domain import Asset, OfficialReference, ProxyReference
-from direction_engine_v3.domain._validation import require_utc
+from direction_engine_v3.domain._validation import require_decimal, require_utc
 from direction_engine_v3.features.directional import ExternalDirectionalSnapshot
 from direction_engine_v3.market_data import CryptoTopOfBook, CryptoTrade
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+_MAX_REFERENCE_HISTORY = 1024
+_MAX_BOOK_HISTORY = 1024
+_MAX_TRADE_HISTORY = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +46,15 @@ class ExternalTemporalState:
         self._references: dict[Asset, deque[OfficialReference | ProxyReference]] = {}
         self._books: dict[Asset, deque[CryptoTopOfBook]] = {}
         self._trades: dict[Asset, deque[CryptoTrade]] = {}
+        self._l5_imbalance: dict[Asset, tuple[datetime, Decimal]] = {}
+        self._perpetual_price: dict[Asset, tuple[datetime, Decimal]] = {}
         self._dedup_skips: dict[Asset, dict[str, int]] = {}
         self._identity_conflicts: dict[Asset, dict[str, int]] = {}
 
     def add_reference(self, reference: OfficialReference | ProxyReference) -> None:
-        queue = self._references.setdefault(reference.asset, deque())
+        queue = self._references.setdefault(
+            reference.asset, deque(maxlen=_MAX_REFERENCE_HISTORY)
+        )
         if self._deduplicate_source_identities:
             identity = _reference_identity(reference)
             conflict_key = _reference_conflict_key(reference)
@@ -59,8 +67,17 @@ class ExternalTemporalState:
                     return
         queue.append(reference)
 
-    def add_book(self, book: CryptoTopOfBook) -> None:
-        queue = self._books.setdefault(book.asset, deque())
+    def add_book(
+        self,
+        book: CryptoTopOfBook,
+        *,
+        book_imbalance_l5: Decimal | None = None,
+    ) -> None:
+        queue = self._books.setdefault(book.asset, deque(maxlen=_MAX_BOOK_HISTORY))
+        if book_imbalance_l5 is not None:
+            require_decimal("book_imbalance_l5", book_imbalance_l5, minimum=-_ONE, maximum=_ONE)
+            book_ts = book.lineage.source_ts or book.lineage.recv_ts
+            self._l5_imbalance[book.asset] = (book_ts, book_imbalance_l5)
         if self._deduplicate_source_identities:
             identity = _book_identity(book)
             for item in queue:
@@ -74,13 +91,42 @@ class ExternalTemporalState:
         queue.append(book)
 
     def add_trade(self, trade: CryptoTrade) -> None:
-        queue = self._trades.setdefault(trade.asset, deque())
+        queue = self._trades.setdefault(trade.asset, deque(maxlen=_MAX_TRADE_HISTORY))
         if self._deduplicate_source_identities:
             identity = _trade_identity(trade)
             if any(_trade_identity(item) == identity for item in queue):
                 self._record_dedup_skip(trade.asset, "trade")
                 return
         queue.append(trade)
+
+    def add_perpetual_price(
+        self, asset: Asset, price: Decimal, *, source_ts: datetime
+    ) -> None:
+        require_decimal("price", price, minimum=_ZERO, minimum_exclusive=True)
+        require_utc("source_ts", source_ts)
+        existing = self._perpetual_price.get(asset)
+        if existing is None or source_ts >= existing[0]:
+            self._perpetual_price[asset] = (source_ts, price)
+
+    def add_perpetual_trade(self, trade: CryptoTrade) -> None:
+        source_ts = trade.lineage.source_ts or trade.lineage.recv_ts
+        self.add_perpetual_price(trade.asset, trade.price, source_ts=source_ts)
+
+    def latest_book(self, asset: Asset) -> CryptoTopOfBook | None:
+        queue = self._books.get(asset)
+        return queue[-1] if queue else None
+
+    def latest_reference(self, asset: Asset) -> OfficialReference | ProxyReference | None:
+        queue = self._references.get(asset)
+        return queue[-1] if queue else None
+
+    def btc_lead_return_30s(self, *, observed_at: datetime) -> Decimal | None:
+        require_utc("observed_at", observed_at)
+        self._prune(Asset.BTC, observed_at)
+        btc_refs = tuple(self._references.get(Asset.BTC, ()))
+        if len(btc_refs) < 2:
+            return None
+        return _windowed_log_return(btc_refs, window=timedelta(seconds=30))
 
     def build_snapshot(
         self,
@@ -153,12 +199,43 @@ class ExternalTemporalState:
         flip_rate = Decimal(flips) / Decimal(max(len(signs) - 1, 1))
         signal_stability = _ONE - min(_ONE, flip_rate)
         regime_score = min(_ONE, realized_volatility * Decimal("100"))
+
+        return_10s = _windowed_log_return(references, window=timedelta(seconds=10))
+        return_30s = _windowed_log_return(references, window=timedelta(seconds=30))
+        return_60s = _windowed_log_return(references, window=timedelta(seconds=60))
+        sigma_per_sqrt_sec = _realized_vol_per_sqrt_sec(references)
+        trade_imbalance_30s = _windowed_trade_imbalance(
+            trades, observed_at=observed_at, window=timedelta(seconds=30)
+        )
+        l5_entry = self._l5_imbalance.get(asset)
+        book_imbalance_l5 = (
+            l5_entry[1]
+            if l5_entry is not None
+            and timedelta(0) <= observed_at - l5_entry[0] <= self._max_age
+            else None
+        )
+        perp_entry = self._perpetual_price.get(asset)
+        real_spot_perp_basis = (
+            (perp_entry[1] - spread_mid) / spread_mid
+            if perp_entry is not None
+            and spread_mid > _ZERO
+            and timedelta(0) <= observed_at - perp_entry[0] <= self._max_age
+            else None
+        )
+        btc_lead_30s = (
+            return_30s
+            if asset is Asset.BTC
+            else self.btc_lead_return_30s(observed_at=observed_at)
+        )
+
         diagnostics = self._diagnostics(
             asset,
             returns=returns,
             signs=tuple(signs),
             flip_count=flips,
         )
+        diagnostics["perpetual_sample_present"] = real_spot_perp_basis is not None
+        diagnostics["l5_imbalance_present"] = book_imbalance_l5 is not None
         return TemporalFeatureResult(
             ExternalDirectionalSnapshot(
                 current_reference=current_reference,
@@ -176,6 +253,14 @@ class ExternalTemporalState:
                 regime_score=regime_score,
                 source="external-temporal-state-v1",
                 source_ts=max(current_reference.source_ts, book_source_ts),
+                return_10s=return_10s,
+                return_30s=return_30s,
+                return_60s=return_60s,
+                realized_vol_per_sqrt_sec=sigma_per_sqrt_sec,
+                trade_imbalance_30s=trade_imbalance_30s,
+                book_imbalance_l5=book_imbalance_l5,
+                btc_lead_return_30s=btc_lead_30s,
+                real_spot_perp_basis=real_spot_perp_basis,
             ),
             "FEATURES_READY",
             diagnostics,
@@ -183,7 +268,9 @@ class ExternalTemporalState:
 
     def _prune(self, asset: Asset, observed_at: datetime) -> None:
         for store in (self._references, self._books, self._trades):
-            queue = store.setdefault(asset, deque())
+            queue = store.get(asset)
+            if queue is None:
+                continue
             while queue:
                 item = queue[0]
                 if isinstance(item, OfficialReference | ProxyReference):
@@ -334,3 +421,73 @@ def _book_payload(book: CryptoTopOfBook) -> tuple[str, str, str, str]:
 
 def _trade_identity(trade: CryptoTrade) -> tuple[str, str, int]:
     return (trade.lineage.source.value, trade.asset.value, trade.trade_id)
+
+
+def _windowed_log_return(
+    references: tuple[OfficialReference | ProxyReference, ...],
+    *,
+    window: timedelta,
+) -> Decimal | None:
+    if len(references) < 2:
+        return None
+    latest = references[-1]
+    cutoff = latest.source_ts - window
+    candidates = [item for item in references[:-1] if item.source_ts <= cutoff]
+    anchor = candidates[-1] if candidates else references[0]
+    if anchor.source_ts >= latest.source_ts:
+        return None
+    if anchor.value <= _ZERO or latest.value <= _ZERO:
+        return None
+    ratio = float(latest.value) / float(anchor.value)
+    if ratio <= 0.0 or not math.isfinite(ratio):
+        return None
+    return Decimal(f"{math.log(ratio):.10f}")
+
+
+def _realized_vol_per_sqrt_sec(
+    references: tuple[OfficialReference | ProxyReference, ...],
+) -> Decimal | None:
+    """Estimate time-normalized realized volatility per sqrt(second)."""
+
+    if len(references) < 2:
+        return None
+    sum_sq_log_ret = 0.0
+    total_dt = 0.0
+    for left, right in pairwise(references):
+        dt = (right.source_ts - left.source_ts).total_seconds()
+        if dt <= 0.0:
+            continue
+        if left.value <= _ZERO or right.value <= _ZERO:
+            continue
+        ratio = float(right.value) / float(left.value)
+        if ratio <= 0.0 or not math.isfinite(ratio):
+            continue
+        log_ret = math.log(ratio)
+        sum_sq_log_ret += log_ret * log_ret
+        total_dt += dt
+    if total_dt <= 0.0 or not math.isfinite(sum_sq_log_ret):
+        return None
+    sigma = math.sqrt(sum_sq_log_ret / total_dt)
+    if not math.isfinite(sigma):
+        return None
+    return Decimal(f"{sigma:.10f}")
+
+
+def _windowed_trade_imbalance(
+    trades: tuple[CryptoTrade, ...],
+    *,
+    observed_at: datetime,
+    window: timedelta,
+) -> Decimal | None:
+    cutoff = observed_at - window
+    signed = _ZERO
+    total = _ZERO
+    for trade in trades:
+        ts = trade.lineage.source_ts or trade.lineage.recv_ts
+        if ts < cutoff or ts > observed_at:
+            continue
+        signed += -trade.quantity if trade.buyer_is_maker else trade.quantity
+        total += trade.quantity
+    if total <= _ZERO:
+        return None
+    return signed / total

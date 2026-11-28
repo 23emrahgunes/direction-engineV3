@@ -17,7 +17,10 @@ MINIMUM_LABELED_UNIQUE_CONDITIONS = 100
 MINIMUM_CLASS_COUNT_PER_SIDE = 20
 MINIMUM_ELIGIBLE_LABEL_COVERAGE = 0.80
 CHECKPOINT_TARGETS_SECONDS = (120, 90, 60, 45)
+CHECKPOINT_TARGETS_SECONDS_V2 = (120, 90, 60, 45, 30)
 CHECKPOINT_TOLERANCE_SECONDS = 10
+FEATURE_SCHEMA_VERSION_V1 = "v3.15.3-directional-official-ptb"
+FEATURE_SCHEMA_VERSION_V2 = "v3.16.0-directional-5m-v2"
 SOL5M_PROSPECTIVE_EVIDENCE_SCHEMA_VERSION = "SOL5M_PROSPECTIVE_EVIDENCE_V2"
 SOL5M_PROSPECTIVE_LEGACY_SCHEMA_VERSION = "SOL5M_PROSPECTIVE_EVIDENCE_V1"
 SOL5M_PROSPECTIVE_MINIMUM_LABELED_CONDITIONS = 100
@@ -37,6 +40,24 @@ REQUIRED_SIGNAL_FEATURES = frozenset(
         "external_book_imbalance",
         "microprice_distance",
         "signal_stability",
+        "flip_rate",
+        "regime_score",
+    }
+)
+REQUIRED_SIGNAL_FEATURES_V2 = frozenset(
+    {
+        "ptb_normalized_distance",
+        "log_moneyness",
+        "tte_fraction",
+        "twap_lock_fraction",
+        "short_return",
+        "medium_return",
+        "momentum",
+        "realized_volatility",
+        "volatility_acceleration",
+        "trade_imbalance",
+        "external_book_imbalance",
+        "microprice_distance",
         "flip_rate",
         "regime_score",
     }
@@ -1067,8 +1088,16 @@ class SQLiteDirectionalCorpusRepository:
         missing_counts: dict[str, int] = {}
         feature_counts: dict[str, int] = {}
         future_timestamp_violations = 0
+        both_sides_priced_rows = 0
         for (payload_raw,) in feature_rows:
             payload = json.loads(str(payload_raw))
+            valuation = payload.get("valuation_pricing")
+            if (
+                isinstance(valuation, dict)
+                and valuation.get("up_all_in_cost") is not None
+                and valuation.get("down_all_in_cost") is not None
+            ):
+                both_sides_priced_rows += 1
             feature_vector = payload.get("feature_vector")
             if not isinstance(feature_vector, dict):
                 missing_counts["feature_vector"] = missing_counts.get("feature_vector", 0) + 1
@@ -1109,7 +1138,7 @@ class SQLiteDirectionalCorpusRepository:
         unlabeled_unique_conditions = unique_conditions - labeled_unique_conditions
         return {
             "status": "DIRECTIONAL_CHECKPOINT_DATASET_READY",
-            "checkpoint_targets_seconds": [120, 90, 60, 45],
+            "checkpoint_targets_seconds": [120, 90, 60, 45, 30],
             "checkpoint_tolerance_seconds": 10,
             "total_rows": total_rows,
             "labeled_rows": labeled_rows,
@@ -1122,6 +1151,10 @@ class SQLiteDirectionalCorpusRepository:
                 str(labeled_unique_conditions / unique_conditions)
                 if unique_conditions
                 else "0"
+            ),
+            "both_sides_priced_rows": both_sides_priced_rows,
+            "pricing_coverage_rows": (
+                str(both_sides_priced_rows / total_rows) if total_rows else "0"
             ),
             "multi_label_condition_count": int((multi_label_row or (0,))[0] or 0),
             "buckets": buckets,
@@ -1406,7 +1439,8 @@ class SQLiteDirectionalCorpusRepository:
                 FROM directional_checkpoint_observations
                 WHERE outcome_json IS NULL
                 GROUP BY condition_id,asset,horizon
-                ORDER BY first_observed_at ASC
+                ORDER BY CASE WHEN horizon = '5m' THEN 0 ELSE 1 END,
+                         first_observed_at ASC
                 LIMIT ?
                 """,
                 (limit,),

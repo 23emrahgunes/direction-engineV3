@@ -164,7 +164,7 @@ def test_shadow_daemon_records_evaluations_and_blocks_unpromoted_directional_pap
     )
     assert (
         window.fingerprint.feature_schema_version
-        == "v3.15.3-directional-official-ptb"
+        == "v3.16.0-directional-5m-v2"
     )
     shadow.save_window_once(window_id=window.window_id, payload=window.as_dict(), started_at=NOW)
     daemon = ShadowDaemon(

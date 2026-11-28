@@ -207,6 +207,10 @@ def parse_fee_schedule(
     )
 
 
+_POLYMARKET_CRYPTO_DYNAMIC_RATE: Final = Decimal("0.25")
+_POLYMARKET_CRYPTO_DYNAMIC_EXPONENT: Final = Decimal("2")
+
+
 def parse_fee_rate(
     raw: object,
     *,
@@ -216,12 +220,16 @@ def parse_fee_rate(
     recv_ts: datetime,
     normalized_ts: datetime,
     recv_monotonic_ns: int,
+    dynamic_crypto_curve: bool = False,
 ) -> FeeSchedule:
     """Parse the current public CLOB token fee-rate payload.
 
     The documented endpoint returns a token-scoped ``base_fee`` integer in basis
     points.  The response does not echo the token ID, so the caller must pass
-    the requested and expected token IDs to keep lineage explicit.
+    the requested and expected token IDs to keep lineage explicit.  When
+    explicit dynamic parameters (``rate``/``exponent`` or ``fd``) are present,
+    or when ``dynamic_crypto_curve=True`` for fee-enabled short-horizon crypto
+    markets, the schedule uses ``taker_fee_mode="dynamic"``.
     """
 
     if not token_id or token_id != token_id.strip():
@@ -232,12 +240,26 @@ def parse_fee_rate(
     base_fee = payload.get("base_fee")
     if base_fee is None:
         raise MarketDataSchemaError("fee-rate payload requires base_fee")
+    taker_base_bps = _fee_rate_bps(base_fee)
+    explicit_rate, explicit_exponent = _optional_dynamic_params(payload)
+    if explicit_rate is not None and explicit_exponent is not None:
+        rate: Decimal | None = explicit_rate
+        exponent: Decimal | None = explicit_exponent
+        taker_fee_mode = "dynamic"
+    elif dynamic_crypto_curve and taker_base_bps > Decimal("0"):
+        rate = _POLYMARKET_CRYPTO_DYNAMIC_RATE
+        exponent = _POLYMARKET_CRYPTO_DYNAMIC_EXPONENT
+        taker_fee_mode = "dynamic"
+    else:
+        rate = None
+        exponent = None
+        taker_fee_mode = "bps"
     return FeeSchedule(
         condition_id=condition_id,
         maker_base_bps=Decimal("0"),
-        taker_base_bps=_fee_rate_bps(base_fee),
-        rate=None,
-        exponent=None,
+        taker_base_bps=taker_base_bps,
+        rate=rate,
+        exponent=exponent,
         lineage=EventLineage(
             source=DataSource.POLYMARKET_CLOB,
             source_ts=None,
@@ -245,8 +267,28 @@ def parse_fee_rate(
             normalized_ts=normalized_ts,
             recv_monotonic_ns=recv_monotonic_ns,
         ),
-        taker_fee_mode="bps",
+        taker_fee_mode=taker_fee_mode,
     )
+
+
+def _optional_dynamic_params(payload: JsonObject) -> tuple[Decimal | None, Decimal | None]:
+    raw_rate = payload.get("rate")
+    raw_exp = payload.get("exponent")
+    if raw_rate is None and raw_exp is None:
+        fd = payload.get("fd")
+        if isinstance(fd, dict):
+            raw_rate = fd.get("r")
+            raw_exp = fd.get("e")
+    if raw_rate is None or raw_exp is None:
+        return None, None
+    try:
+        rate = Decimal(str(raw_rate))
+        exponent = Decimal(str(raw_exp))
+    except (InvalidOperation, ValueError) as exc:
+        raise MarketDataSchemaError("fee-rate dynamic parameters are invalid") from exc
+    if not rate.is_finite() or not exponent.is_finite() or rate < 0 or exponent < 0:
+        raise MarketDataSchemaError("fee-rate dynamic parameters must be non-negative finite")
+    return rate, exponent
 
 
 def parse_market_resolved(
