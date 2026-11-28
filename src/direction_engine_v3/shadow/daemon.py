@@ -108,6 +108,7 @@ from direction_engine_v3.models import (
     ShadowModelState,
     directional_paper_governance_decision,
     load_paper_registry_from_corpus,
+    load_promoted_models,
     paper_research_baseline_forecast,
 )
 from direction_engine_v3.pricing import (
@@ -967,6 +968,8 @@ class ShadowDaemon:
         clock: SystemClock | None = None,
         poll_seconds: float = 5.0,
         settlement_interval_seconds: float = 0.0,
+        model_artifact_dir: Path | None = None,
+        promotion_store_path: Path | None = None,
     ) -> None:
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be positive")
@@ -982,33 +985,68 @@ class ShadowDaemon:
         self._clock = clock or SystemClock()
         self._poll_seconds = poll_seconds
         self._settlement_interval_seconds = settlement_interval_seconds
+        self._model_artifact_dir = model_artifact_dir
+        self._promotion_store_path = (
+            promotion_store_path
+            if promotion_store_path is not None
+            else (
+                model_artifact_dir / "promotions.json"
+                if model_artifact_dir is not None
+                else None
+            )
+        )
         self._last_settlement_at: datetime | None = None
         self._last_report_at: datetime | None = None
+        self.reload_models()
+        self._sol5m_frozen_challenger: P23FrozenChallenger | None = None
+
+    def reload_models(self) -> None:
+        """Load unified 12-bucket registry (preferring verified v2 5m artifacts) and promotions."""
+
         model_registry_started_monotonic = self._clock.monotonic_ns()
         _shadow_runtime_log(
             "PAPER_MODEL_REGISTRY_LOAD_START",
-            window_id=evidence_window.window_id,
-            corpus_configured=directional_corpus_repository is not None,
+            window_id=self._evidence_window.window_id,
+            corpus_configured=self._directional_corpus_repository is not None,
+            artifact_dir=(
+                None if self._model_artifact_dir is None else str(self._model_artifact_dir)
+            ),
+            promotion_store=(
+                None if self._promotion_store_path is None else str(self._promotion_store_path)
+            ),
             max_records_per_bucket=_PAPER_MODEL_MAX_TRAINING_RECORDS_PER_BUCKET,
         )
         self._paper_model_result = load_paper_registry_from_corpus(
-            directional_corpus_repository,
+            self._directional_corpus_repository,
             max_records_per_bucket=_PAPER_MODEL_MAX_TRAINING_RECORDS_PER_BUCKET,
+            artifact_dir=self._model_artifact_dir,
+        )
+        self._registry = self._paper_model_result.registry
+        self._promoted_models = load_promoted_models(
+            self._promotion_store_path,
+            registry=self._registry,
         )
         model_registry_elapsed_ms = (
             self._clock.monotonic_ns() - model_registry_started_monotonic
         ) / 1_000_000
         _shadow_runtime_log(
             "PAPER_MODEL_REGISTRY_LOAD_DONE",
-            window_id=evidence_window.window_id,
+            window_id=self._evidence_window.window_id,
             elapsed_ms=round(model_registry_elapsed_ms, 3),
             report_count=len(self._paper_model_result.reports),
             ready_bucket_count=sum(
                 1 for item in self._paper_model_result.reports if item.state == "SHADOW_CANDIDATE"
             ),
+            v2_artifact_bucket_count=sum(
+                1
+                for item in self._paper_model_result.reports
+                if item.artifact_source == "FIVE_MIN_V2_ARTIFACT"
+                and item.state == "SHADOW_CANDIDATE"
+            ),
+            promoted_paper_bucket_count=sum(
+                1 for item in self._promoted_models.values() if item.paper_execution_allowed
+            ),
         )
-        self._registry = self._paper_model_result.registry
-        self._sol5m_frozen_challenger: P23FrozenChallenger | None = None
 
     async def run_once(self) -> ShadowCycleResult:
         cycle_started_at = self._clock.utc_now()
@@ -1408,7 +1446,9 @@ class ShadowDaemon:
         trade_recorded = False
         directional_execution: dict[str, object] = {}
         execution_abstains = 0
-        governance = directional_paper_governance_decision(state.bucket, forecast)
+        governance = directional_paper_governance_decision(
+            state.bucket, forecast, self._promoted_models
+        )
         if assessment.action is DecisionAction.TRADE:
             if governance.paper_execution_allowed:
                 trade_recorded, directional_execution, execution_abstains = (
@@ -1495,6 +1535,8 @@ class ShadowDaemon:
                 "model_state": forecast_status["model_state"],
                 "model_reason": forecast_status["model_reason"],
                 "model_version": forecast.model_version if forecast is not None else None,
+                "model_artifact_checksum": forecast_status.get("model_artifact_checksum"),
+                "model_family": forecast_status.get("model_family"),
                 "calibration_state": forecast_status["calibration_state"],
                 "calibration_version": calibration.calibration_version
                 if calibration is not None
@@ -1591,7 +1633,8 @@ class ShadowDaemon:
         *,
         model_status: ShadowBucketModelStatus,
     ) -> tuple[ProbabilityForecast | None, CalibrationReadiness | None, dict[str, object]]:
-        readiness = self._registry.state_for(state.bucket).readiness
+        bucket_state = self._registry.state_for(state.bucket)
+        readiness = bucket_state.readiness
         report = self._paper_model_result.report_for(state.bucket)
         if features is None:
             return (
@@ -1608,13 +1651,24 @@ class ShadowDaemon:
                 forecast = self._registry.forecast(
                     features, generated_at=state.observed_at
                 )
+                v2_artifact = bucket_state.v2_artifact
                 return (
                     forecast,
                     readiness,
                     {
                         "model_state": ShadowModelState.SHADOW_CANDIDATE.value,
-                        "model_reason": "PAPER_BUCKET_MODEL_READY",
+                        "model_reason": (
+                            "FIVE_MIN_V2_ARTIFACT_READY"
+                            if v2_artifact is not None
+                            else "PAPER_BUCKET_MODEL_READY"
+                        ),
                         "calibration_state": "CALIBRATION_READY",
+                        "model_artifact_checksum": (
+                            None if v2_artifact is None else v2_artifact.artifact_checksum
+                        ),
+                        "model_family": (
+                            None if v2_artifact is None else v2_artifact.model_family
+                        ),
                     },
                 )
             except Exception as exc:
@@ -3316,6 +3370,8 @@ async def run_daemon(
     commit: str,
     once: bool,
     poll_seconds: float,
+    model_artifact_dir: Path | None = None,
+    promotion_store_path: Path | None = None,
 ) -> ShadowCycleResult | None:
     if TradingMode.PAPER.value != APP_MODE or LIVE_TRADING_ENABLED or LIVE_AUTO_ARM:
         raise RuntimeError("shadow daemon requires PAPER defaults and LIVE disabled/unarmed")
@@ -3417,6 +3473,8 @@ async def run_daemon(
             clock=clock,
             poll_seconds=poll_seconds,
             settlement_interval_seconds=_SETTLEMENT_AND_REPORT_INTERVAL_SECONDS,
+            model_artifact_dir=model_artifact_dir,
+            promotion_store_path=promotion_store_path,
         )
         _shadow_runtime_log(
             "SHADOW_DAEMON_CONSTRUCT_DONE",
@@ -3507,6 +3565,14 @@ def main() -> None:
     parser.add_argument(
         "--report-dir", default=os.environ.get("RUNTIME_REPORT_DIR", "runtime/reports")
     )
+    parser.add_argument(
+        "--artifact-dir",
+        default=os.environ.get("RUNTIME_MODEL_ARTIFACT_DIR", "runtime/model_artifacts"),
+    )
+    parser.add_argument(
+        "--promotion-store",
+        default=os.environ.get("RUNTIME_PROMOTION_STORE", None),
+    )
     parser.add_argument("--aws-user-id", required=True)
     parser.add_argument("--aws-account", required=True)
     parser.add_argument("--aws-arn", required=True)
@@ -3514,6 +3580,12 @@ def main() -> None:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--poll-seconds", type=float, default=5.0)
     args = parser.parse_args()
+    artifact_dir = Path(args.artifact_dir)
+    promotion_store = (
+        Path(args.promotion_store)
+        if args.promotion_store
+        else artifact_dir / "promotions.json"
+    )
     result = asyncio.run(
         run_daemon(
             data_dir=Path(args.data_dir),
@@ -3524,6 +3596,8 @@ def main() -> None:
             commit=args.commit,
             once=args.once,
             poll_seconds=args.poll_seconds,
+            model_artifact_dir=artifact_dir,
+            promotion_store_path=promotion_store,
         )
     )
     if result is not None:

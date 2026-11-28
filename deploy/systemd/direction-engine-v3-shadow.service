@@ -15,6 +15,7 @@ Environment=LIVE_AUTO_ARM=false
 Environment=RUNTIME_DATA_DIR=/home/ubuntu/direction-engine-v3/runtime/data
 Environment=RUNTIME_LOG_DIR=/home/ubuntu/direction-engine-v3/runtime/logs
 Environment=RUNTIME_REPORT_DIR=/home/ubuntu/direction-engine-v3/runtime/reports
+Environment=RUNTIME_MODEL_ARTIFACT_DIR=/home/ubuntu/direction-engine-v3/runtime/model_artifacts
 Environment=AWS_USER_ID=605618941421
 Environment=AWS_ACCOUNT=605618941421
 Environment=AWS_ARN=arn:aws:iam::605618941421:root

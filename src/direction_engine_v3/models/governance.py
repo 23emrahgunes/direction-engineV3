@@ -6,6 +6,7 @@ from enum import StrEnum
 
 from direction_engine_v3.domain import ProbabilityForecast
 from direction_engine_v3.market_data import SUPPORTED_MARKET_BUCKETS, MarketBucket
+from direction_engine_v3.models.artifact_v2 import FIVE_MIN_MODEL_ID_PREFIX
 from direction_engine_v3.models.paper_runtime import (
     PAPER_RESEARCH_BASELINE_MODEL_VERSION,
     PAPER_TRAINED_MODEL_VERSION_PREFIX,
@@ -73,9 +74,9 @@ def directional_paper_governance_decision(
 ) -> ModelGovernanceDecision:
     """Return the PAPER execution permission for a Directional model.
 
-    P2.0.0 intentionally grants no PAPER authority. Forecasts may still be produced
-    for SHADOW/research evidence, but artifacts do not become trade-authorized merely
-    by existing.
+    Forecasts may still be produced for SHADOW/research evidence, but artifacts
+    do not become PAPER-authorized merely by existing; an explicit verified
+    promotion entry in promoted_models is required.
     """
 
     model_version = None if forecast is None else forecast.model_version
@@ -94,6 +95,9 @@ def directional_paper_governance_decision(
             )
     if model_version == PAPER_RESEARCH_BASELINE_MODEL_VERSION:
         state = ModelGovernanceState.HISTORICAL_RESEARCH_ONLY
+        reason = "MODEL_NOT_PROMOTED"
+    elif model_version is not None and model_version.startswith(FIVE_MIN_MODEL_ID_PREFIX):
+        state = ModelGovernanceState.SHADOW_CANDIDATE
         reason = "MODEL_NOT_PROMOTED"
     elif model_version is not None and model_version.startswith(
         f"{PAPER_TRAINED_MODEL_VERSION_PREFIX}:"
