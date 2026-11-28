@@ -168,10 +168,45 @@ def test_paper_runtime_standardizes_features_and_preserves_multibin_signal(
     repo = SQLiteDirectionalCorpusRepository(tmp_path / "corpus.sqlite3")
     repo.initialize()
     base_ts = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    extra_required = (
+        ("tte_fraction", 0.20, 0.01),
+        ("short_return", 0.0001, 0.00001),
+        ("medium_return", 0.0002, 0.00001),
+        ("momentum", 0.0001, 0.00001),
+        ("realized_volatility", 0.0020, 0.0001),
+        ("volatility_acceleration", 0.0001, 0.00001),
+        ("trade_imbalance", 0.10, 0.01),
+        ("external_book_imbalance", 0.10, 0.01),
+        ("microprice_distance", 0.0001, 0.00001),
+        ("signal_stability", 0.90, 0.01),
+        ("flip_rate", 0.05, 0.005),
+    )
     for idx in range(40):
         signal = -0.004 + 0.0002 * idx
         outcome_up = idx >= 20
         ts = base_ts + timedelta(minutes=5 * idx)
+        feature_rows = [
+            {
+                "name": "ptb_normalized_distance",
+                "value": f"{signal:.6f}",
+                "source": "EXT",
+                "source_ts": ts.isoformat(),
+            },
+            {
+                "name": "regime_score",
+                "value": f"{100.0 + (idx % 5) * 10.0:.2f}",
+                "source": "EXT",
+                "source_ts": ts.isoformat(),
+            },
+        ] + [
+            {
+                "name": fname,
+                "value": f"{base + (idx % 4) * step:.6f}",
+                "source": "EXT",
+                "source_ts": ts.isoformat(),
+            }
+            for fname, base, step in extra_required
+        ]
         repo.save_pre_outcome(
             record_id=f"rec-{idx:03d}",
             asset=Asset.BTC,
@@ -185,20 +220,7 @@ def test_paper_runtime_standardizes_features_and_preserves_multibin_signal(
                     "horizon": "5m",
                     "feature_set_version": "legacy-test-v1",
                     "generated_at": ts.isoformat(),
-                    "features": [
-                        {
-                            "name": "ptb_normalized_distance",
-                            "value": f"{signal:.6f}",
-                            "source": "EXT",
-                            "source_ts": ts.isoformat(),
-                        },
-                        {
-                            "name": "regime_score",
-                            "value": f"{100.0 + (idx % 5) * 10.0:.2f}",
-                            "source": "EXT",
-                            "source_ts": ts.isoformat(),
-                        },
-                    ],
+                    "features": feature_rows,
                 },
                 "price_to_beat": {
                     "condition_id": f"cond-{idx:03d}",
@@ -222,6 +244,10 @@ def test_paper_runtime_standardizes_features_and_preserves_multibin_signal(
     assert len(state.calibrator.bins) >= 2
 
     future_ts = base_ts + timedelta(days=2)
+    extra_fv = tuple(
+        FeatureValue(fname, Decimal(f"{base:.6f}"), "EXT", future_ts)
+        for fname, base, _ in extra_required
+    )
     low_vec = FeatureVector(
         "mkt-low",
         Asset.BTC,
@@ -230,6 +256,7 @@ def test_paper_runtime_standardizes_features_and_preserves_multibin_signal(
         (
             FeatureValue("ptb_normalized_distance", Decimal("-0.004"), "EXT", future_ts),
             FeatureValue("regime_score", Decimal("120.0"), "EXT", future_ts),
+            *extra_fv,
         ),
         future_ts,
     )
@@ -241,6 +268,7 @@ def test_paper_runtime_standardizes_features_and_preserves_multibin_signal(
         (
             FeatureValue("ptb_normalized_distance", Decimal("0.004"), "EXT", future_ts),
             FeatureValue("regime_score", Decimal("120.0"), "EXT", future_ts),
+            *extra_fv,
         ),
         future_ts,
     )

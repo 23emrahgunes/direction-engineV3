@@ -105,6 +105,8 @@ from direction_engine_v3.market_data.official_runtime import (
 from direction_engine_v3.models import (
     PAPER_RESEARCH_BASELINE_MODEL_VERSION,
     CalibrationReadiness,
+    FiveMinRuntimeArtifact,
+    ModelGovernanceDecision,
     ShadowBucketModelStatus,
     ShadowModelState,
     directional_paper_governance_decision,
@@ -1440,13 +1442,28 @@ class ShadowDaemon:
         forecast, calibration, forecast_status = self._directional_forecast(
             state, model_status=model_status
         )
-        directional_policy = DirectionalPolicy(
-            minimum_net_edge=Decimal("0.03"),
-            uncertainty_buffer=Decimal("0.01"),
-            minimum_signal_stability=Decimal("0.70"),
-            maximum_flip_rate=Decimal("0.20"),
-            max_forecast_age=timedelta(seconds=5),
-        )
+        bucket_state = self._registry.state_for(state.bucket)
+        v2_artifact = bucket_state.v2_artifact
+        if v2_artifact is not None:
+            directional_policy = DirectionalPolicy(
+                minimum_net_edge=Decimal(str(v2_artifact.min_net_edge)),
+                uncertainty_buffer=Decimal(str(v2_artifact.uncertainty_buffer)),
+                minimum_signal_stability=Decimal("0.70"),
+                maximum_flip_rate=Decimal("0.20"),
+                max_forecast_age=timedelta(seconds=5),
+                target_checkpoint_seconds=Decimal(str(v2_artifact.selected_checkpoint)),
+                checkpoint_tolerance_seconds=Decimal(
+                    str(v2_artifact.checkpoint_tolerance_seconds)
+                ),
+            )
+        else:
+            directional_policy = DirectionalPolicy(
+                minimum_net_edge=Decimal("0.03"),
+                uncertainty_buffer=Decimal("0.01"),
+                minimum_signal_stability=Decimal("0.70"),
+                maximum_flip_rate=Decimal("0.20"),
+                max_forecast_age=timedelta(seconds=5),
+            )
         assessment = assess_directional_edge(
             state.discovery.market,
             state.price_to_beat,
@@ -1491,6 +1508,9 @@ class ShadowDaemon:
                         if calibration is not None
                         else None,
                         uncertainty_buffer=directional_policy.uncertainty_buffer,
+                        governance=governance,
+                        v2_artifact=v2_artifact,
+                        directional_policy=directional_policy,
                     )
                 )
             else:
@@ -1826,6 +1846,9 @@ class ShadowDaemon:
         forecast: ProbabilityForecast | None,
         calibration_version: str | None,
         uncertainty_buffer: Decimal = Decimal("0.01"),
+        governance: ModelGovernanceDecision | None = None,
+        v2_artifact: FiveMinRuntimeArtifact | None = None,
+        directional_policy: DirectionalPolicy | None = None,
     ) -> tuple[bool, dict[str, object], int]:
         assert state.discovery is not None
         market = state.discovery.market
@@ -2148,6 +2171,46 @@ class ShadowDaemon:
                 "cost_basis_usdc": str(candidate.required_capital),
                 "shares": str(execution_quantity),
                 "model_version": forecast.model_version if forecast is not None else None,
+                "model_artifact_checksum": (
+                    v2_artifact.artifact_checksum
+                    if v2_artifact is not None
+                    else governance.artifact_checksum
+                    if governance is not None
+                    else None
+                ),
+                "promotion_id": governance.promotion_id if governance is not None else None,
+                "promoted_at": (
+                    governance.promoted_at.isoformat()
+                    if governance is not None and governance.promoted_at is not None
+                    else None
+                ),
+                "model_frozen_at": (
+                    v2_artifact.trained_through.isoformat() if v2_artifact is not None else None
+                ),
+                "selected_checkpoint": (
+                    v2_artifact.selected_checkpoint if v2_artifact is not None else None
+                ),
+                "checkpoint_tolerance_seconds": (
+                    v2_artifact.checkpoint_tolerance_seconds if v2_artifact is not None else None
+                ),
+                "decision_policy": (
+                    {
+                        "min_net_edge": str(directional_policy.minimum_net_edge),
+                        "uncertainty_buffer": str(directional_policy.uncertainty_buffer),
+                        "target_checkpoint_seconds": (
+                            str(directional_policy.target_checkpoint_seconds)
+                            if directional_policy.target_checkpoint_seconds is not None
+                            else None
+                        ),
+                        "checkpoint_tolerance_seconds": (
+                            str(directional_policy.checkpoint_tolerance_seconds)
+                            if directional_policy.checkpoint_tolerance_seconds is not None
+                            else None
+                        ),
+                    }
+                    if directional_policy is not None
+                    else None
+                ),
                 "calibration_version": calibration_version,
                 "risk_decision_id": risk.risk_decision_id,
                 "risk_approved": True,

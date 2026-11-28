@@ -30,6 +30,8 @@ class DirectionalPolicy:
     minimum_signal_stability: Decimal
     maximum_flip_rate: Decimal
     max_forecast_age: timedelta
+    target_checkpoint_seconds: Decimal | None = None
+    checkpoint_tolerance_seconds: Decimal | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -41,6 +43,27 @@ class DirectionalPolicy:
             require_decimal(name, value, minimum=_ZERO, maximum=_ONE)
         if self.max_forecast_age <= timedelta(0):
             raise ValueError("max_forecast_age must be positive")
+        if (self.target_checkpoint_seconds is None) != (
+            self.checkpoint_tolerance_seconds is None
+        ):
+            raise ValueError(
+                "target_checkpoint_seconds and checkpoint_tolerance_seconds "
+                "must both be set or None"
+            )
+        if self.target_checkpoint_seconds is not None:
+            require_decimal(
+                "target_checkpoint_seconds",
+                self.target_checkpoint_seconds,
+                minimum=_ZERO,
+                minimum_exclusive=True,
+            )
+        if self.checkpoint_tolerance_seconds is not None:
+            require_decimal(
+                "checkpoint_tolerance_seconds",
+                self.checkpoint_tolerance_seconds,
+                minimum=_ZERO,
+                minimum_exclusive=True,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +116,13 @@ def assess_directional_edge(
     require_utc("observed_at", observed_at)
     if observed_at < market.window_start or observed_at >= market.window_end:
         return _abstain(market, observed_at, "MARKET_NOT_ACTIVE")
+    if (
+        policy.target_checkpoint_seconds is not None
+        and policy.checkpoint_tolerance_seconds is not None
+    ):
+        actual_tte = Decimal(str((market.window_end - observed_at).total_seconds()))
+        if abs(actual_tte - policy.target_checkpoint_seconds) > policy.checkpoint_tolerance_seconds:
+            return _abstain(market, observed_at, "CHECKPOINT_WINDOW_MISMATCH")
     if price_to_beat is None:
         return _abstain(market, observed_at, "OFFICIAL_PTB_UNAVAILABLE")
     if features is None:

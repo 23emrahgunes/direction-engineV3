@@ -57,7 +57,7 @@ class FiveMinBurnInPolicy:
 @dataclass(frozen=True, slots=True)
 class FiveMinBurnInAssetReport:
     asset: Asset
-    verdict: str  # "GO_PAPER_CANDIDATE" | "ACCUMULATING" | "NO_GO"
+    verdict: str  # "GO_PAPER_CANDIDATE" | "INSUFFICIENT_EVIDENCE" | "NO_GO"
     # Data & pricing coverage
     v2_row_count: int
     unique_conditions: int
@@ -83,7 +83,7 @@ class FiveMinBurnInAssetReport:
     promotion_id: str | None
     paper_execution_allowed: bool
     promotion_reason: str
-    # Live burn-in paper trade performance
+    # Live burn-in paper trade performance (strictly attributed to current artifact/promotion)
     settled_trade_count: int
     open_trade_count: int
     win_count: int
@@ -104,6 +104,10 @@ class FiveMinBurnInAssetReport:
     # Gates
     gate_table: tuple[dict[str, str], ...]
     failed_gates: tuple[str, ...]
+    # F03/F04 attribution & probability coverage audit fields
+    excluded_trade_count: int = 0
+    excluded_trade_reasons: dict[str, int] | None = None
+    probability_sample_count: int = 0
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -141,6 +145,9 @@ class FiveMinBurnInAssetReport:
             "burn_in": {
                 "settled_trade_count": self.settled_trade_count,
                 "open_trade_count": self.open_trade_count,
+                "excluded_trade_count": self.excluded_trade_count,
+                "excluded_trade_reasons": dict(self.excluded_trade_reasons or {}),
+                "probability_sample_count": self.probability_sample_count,
                 "win_count": self.win_count,
                 "loss_count": self.loss_count,
                 "win_rate": self.win_rate,
@@ -176,6 +183,7 @@ class FiveMinBurnInReport:
     no_go_assets: tuple[str, ...]
     assets: dict[str, FiveMinBurnInAssetReport]
     policy: FiveMinBurnInPolicy
+    insufficient_evidence_assets: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -187,6 +195,7 @@ class FiveMinBurnInReport:
             "real_order_submission": False,
             "overall_verdict": self.overall_verdict,
             "ready_assets": list(self.ready_assets),
+            "insufficient_evidence_assets": list(self.insufficient_evidence_assets),
             "accumulating_assets": list(self.accumulating_assets),
             "no_go_assets": list(self.no_go_assets),
             "policy": {
@@ -225,23 +234,31 @@ def run_5m_burn_in_audit(
     promoted_models = load_promoted_models(promo_path, registry=registry_result.registry)
 
     corpus_stats = _read_corpus_5m_stats(corpus_path)
-    paper_stats = _read_paper_5m_stats(paper_path)
+    paper_rows_by_asset, abstains_by_asset = _read_paper_5m_rows(paper_path)
 
     asset_reports: dict[str, FiveMinBurnInAssetReport] = {}
     ready: list[str] = []
-    accumulating: list[str] = []
+    insufficient: list[str] = []
     no_go: list[str] = []
 
     for asset in Asset:
         bucket = MarketBucket(asset, Horizon.FIVE_MINUTES)
+        v2_artifact = loaded_v2.get(bucket)
+        promo_decision = _resolve_bucket_promotion(bucket, v2_artifact, promoted_models)
+        paper_stats = _aggregate_attributed_paper_stats(
+            rows=paper_rows_by_asset[asset.value],
+            abstains=abstains_by_asset[asset.value],
+            v2_artifact=v2_artifact,
+            promo_decision=promo_decision,
+        )
         report = _audit_single_asset(
             asset=asset,
             bucket=bucket,
             corpus=corpus_stats[asset.value],
-            paper=paper_stats[asset.value],
-            v2_artifact=loaded_v2.get(bucket),
+            paper=paper_stats,
+            v2_artifact=v2_artifact,
             v2_rejection=rejected_v2.get(bucket),
-            promoted_models=promoted_models,
+            promo_decision=promo_decision,
             policy=active_policy,
         )
         asset_reports[asset.value] = report
@@ -250,28 +267,29 @@ def run_5m_burn_in_audit(
         elif report.verdict == "NO_GO":
             no_go.append(asset.value)
         else:
-            accumulating.append(asset.value)
+            insufficient.append(asset.value)
 
-    if ready and not no_go:
+    if ready and not no_go and not insufficient:
         overall = "GO_PAPER_CANDIDATE"
     elif ready:
         overall = "PARTIAL_GO_PAPER_CANDIDATE"
-    elif no_go and not accumulating:
+    elif no_go and not insufficient:
         overall = "NO_GO"
     elif no_go:
-        overall = "MIXED_NO_GO_AND_ACCUMULATING"
+        overall = "MIXED_NO_GO_AND_INSUFFICIENT_EVIDENCE"
     else:
-        overall = "ACCUMULATING"
+        overall = "INSUFFICIENT_EVIDENCE"
 
     return FiveMinBurnInReport(
         schema_version=FIVE_MIN_BURN_IN_SCHEMA_VERSION,
         generated_at=generated_at,
         overall_verdict=overall,
         ready_assets=tuple(ready),
-        accumulating_assets=tuple(accumulating),
+        accumulating_assets=tuple(insufficient),
         no_go_assets=tuple(no_go),
         assets=asset_reports,
         policy=active_policy,
+        insufficient_evidence_assets=tuple(insufficient),
     )
 
 
@@ -282,7 +300,7 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
         f"- Generated At: `{report.generated_at.isoformat()}`",
         f"- Overall Verdict: **{report.overall_verdict}**",
         f"- Ready (`GO_PAPER_CANDIDATE`): `{list(report.ready_assets)}`",
-        f"- Accumulating: `{list(report.accumulating_assets)}`",
+        f"- Insufficient Evidence: `{list(report.insufficient_evidence_assets)}`",
         f"- No-Go: `{list(report.no_go_assets)}`",
         f"- Safety: `APP_MODE={APP_MODE}`, `LIVE_TRADING_ENABLED={LIVE_TRADING_ENABLED}`, "
         f"`real_order_submission=False`",
@@ -290,7 +308,7 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
         "## 4-Asset 5m Summary Matrix",
         "",
         "| Asset | Verdict | Labeled | Pricing Cov | Artifact | Skill vs CLOB | "
-        "Permission | Settled | WinRate | Underdogs | Mean Kelly | PnL (USDC) | "
+        "Permission | Settled (Excl) | WinRate | Underdogs | Mean Kelly | PnL (USDC) | "
         "ROI | MaxDD | Realized Brier |",
         "|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -300,7 +318,8 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
             f"| {item.asset.value} | **{item.verdict}** | {item.labeled_unique_conditions} | "
             f"{item.pricing_coverage:.1%} | {item.artifact_status} "
             f"({item.offline_go_verdict or 'NA'}) | {_fmt_opt(item.brier_skill_vs_clob)} | "
-            f"{item.execution_permission} | {item.settled_trade_count} | "
+            f"{item.execution_permission} | "
+            f"{item.settled_trade_count} ({item.excluded_trade_count}) | "
             f"{_fmt_pct(item.win_rate)} | {item.underdog_trade_count} | "
             f"{_fmt_opt(item.mean_kelly_applied_fraction)} | {item.realized_pnl_usdc:+.4f} | "
             f"{_fmt_pct(item.roi)} | {item.max_drawdown_usdc:.4f} | "
@@ -317,6 +336,8 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
                 f"Checksum: `{item.artifact_checksum}`",
                 f"- Governance: `{item.governance_state}` / `{item.execution_permission}` "
                 f"(`{item.promotion_reason}`)",
+                f"- Excluded Trades: `{item.excluded_trade_count}` "
+                f"({dict(item.excluded_trade_reasons or {})})",
                 f"- Underdog Trades: `{item.underdog_trade_count}` | "
                 f"WinRate: `{_fmt_pct(item.underdog_win_rate)}` | "
                 f"Underdog PnL: `{item.underdog_realized_pnl:+.4f} USDC`",
@@ -333,6 +354,21 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _resolve_bucket_promotion(
+    bucket: MarketBucket,
+    v2_artifact: FiveMinRuntimeArtifact | None,
+    promoted_models: dict[tuple[MarketBucket, str], ModelGovernanceDecision],
+) -> ModelGovernanceDecision | None:
+    if v2_artifact is not None:
+        direct = promoted_models.get((bucket, v2_artifact.model_id))
+        if direct is not None:
+            return direct
+    for (p_bucket, _), decision in promoted_models.items():
+        if p_bucket == bucket:
+            return decision
+    return None
+
+
 def _audit_single_asset(
     *,
     asset: Asset,
@@ -341,9 +377,10 @@ def _audit_single_asset(
     paper: dict[str, object],
     v2_artifact: FiveMinRuntimeArtifact | None,
     v2_rejection: str | None,
-    promoted_models: dict[tuple[MarketBucket, str], ModelGovernanceDecision],
+    promo_decision: ModelGovernanceDecision | None,
     policy: FiveMinBurnInPolicy,
 ) -> FiveMinBurnInAssetReport:
+    del bucket
     # 1. Artifact + offline 3-way benchmark extraction
     if v2_rejection is not None:
         artifact_status = "REJECTED"
@@ -358,16 +395,6 @@ def _audit_single_asset(
     bench = _read_artifact_benchmarks(v2_artifact) if v2_artifact is not None else {}
 
     # 2. Promotion / governance resolution
-    promo_decision: ModelGovernanceDecision | None = None
-    if v2_artifact is not None:
-        promo_decision = promoted_models.get((bucket, v2_artifact.model_id))
-    if promo_decision is None:
-        # Check if a promotion exists for this bucket even if artifact is missing/rejected
-        for (p_bucket, _), decision in promoted_models.items():
-            if p_bucket == bucket:
-                promo_decision = decision
-                break
-
     if promo_decision is not None:
         gov_state = promo_decision.state.value
         exec_perm = promo_decision.execution_permission.value
@@ -387,7 +414,7 @@ def _audit_single_asset(
         paper_allowed = False
         promo_reason = "V2_ARTIFACT_MISSING"
 
-    # 3. Extract corpus & paper metrics
+    # 3. Extract corpus & attributed paper metrics
     v2_rows = int(str(corpus["v2_row_count"]))
     unique_cond = int(str(corpus["unique_conditions"]))
     labeled_cond = int(str(corpus["labeled_unique_conditions"]))
@@ -397,6 +424,10 @@ def _audit_single_asset(
 
     settled_count = int(str(paper["settled_trade_count"]))
     open_count = int(str(paper["open_trade_count"]))
+    excluded_count = int(str(paper["excluded_trade_count"]))
+    excluded_reasons_raw = paper["excluded_trade_reasons"]
+    excluded_reasons = dict(excluded_reasons_raw) if isinstance(excluded_reasons_raw, dict) else {}
+    prob_sample_count = int(str(paper["probability_sample_count"]))
     win_count = int(str(paper["win_count"]))
     loss_count = int(str(paper["loss_count"]))
     win_rate = _opt_float(paper["win_rate"])
@@ -408,23 +439,30 @@ def _audit_single_asset(
     roi = _opt_float(paper["roi"])
     mean_kelly = _opt_float(paper["mean_kelly_applied_fraction"])
     max_dd = float(str(paper["max_drawdown_usdc"]))
+    bucket_max_dd = float(str(paper["bucket_max_drawdown_usdc"]))
     pf = _opt_float(paper["profit_factor"])
     realized_brier = _opt_float(paper["realized_brier"])
     realized_ll = _opt_float(paper["realized_log_loss"])
     abstains_raw = paper["top_abstain_reasons"]
     top_abstains = tuple(abstains_raw) if isinstance(abstains_raw, list) else ()
 
-    # 4. Evaluate 6 Go/No-Go gates
+    # 4. Evaluate 6 Go/No-Go gates fail-closed (F04: missing evidence -> INSUFFICIENT_EVIDENCE)
     failed: list[str] = []
     hard_no_go: list[str] = []
+    insufficient_codes: list[str] = []
 
     if labeled_cond < policy.minimum_labeled_conditions:
         failed.append("DATA_LABELED_CONDITIONS_INSUFFICIENT")
+        insufficient_codes.append("DATA_LABELED_CONDITIONS_INSUFFICIENT")
     if pricing_cov < policy.minimum_pricing_coverage:
         failed.append("DATA_PRICING_COVERAGE_INSUFFICIENT")
+        insufficient_codes.append("DATA_PRICING_COVERAGE_INSUFFICIENT")
 
     brier_skill = _opt_float(bench.get("brier_skill_vs_clob"))
     ll_delta = _opt_float(bench.get("logloss_delta_vs_clob"))
+    clob_brier = _opt_float(bench.get("clob_brier"))
+    matched_clob_count = _opt_int(bench.get("matched_clob_count"))
+    offline_clob_cov = _opt_float(bench.get("clob_coverage"))
     beats_clob = (brier_skill is not None and brier_skill > 0.0) or (
         ll_delta is not None and ll_delta < 0.0
     )
@@ -433,44 +471,68 @@ def _audit_single_asset(
         hard_no_go.append("V2_ARTIFACT_TAMPERED_OR_INVALID")
     elif v2_artifact is None:
         failed.append("V2_ARTIFACT_MISSING")
+        insufficient_codes.append("V2_ARTIFACT_MISSING")
     elif v2_artifact.go_verdict != "GO":
         failed.append("V2_ARTIFACT_NOT_GO")
         hard_no_go.append("V2_ARTIFACT_NOT_GO")
-    elif not beats_clob and (brier_skill is not None or ll_delta is not None):
+    elif clob_brier is None or (brier_skill is None and ll_delta is None):
+        failed.append("V2_ARTIFACT_CLOB_BENCHMARK_MISSING")
+        insufficient_codes.append("V2_ARTIFACT_CLOB_BENCHMARK_MISSING")
+    elif (matched_clob_count is not None and matched_clob_count <= 0) or (
+        offline_clob_cov is not None and offline_clob_cov < 0.30
+    ):
+        failed.append("V2_ARTIFACT_CLOB_COVERAGE_INSUFFICIENT")
+        insufficient_codes.append("V2_ARTIFACT_CLOB_COVERAGE_INSUFFICIENT")
+    elif not beats_clob:
         failed.append("V2_ARTIFACT_DOES_NOT_BEAT_CLOB")
         hard_no_go.append("V2_ARTIFACT_DOES_NOT_BEAT_CLOB")
 
     if gov_state == "QUARANTINED":
         failed.append("PROMOTION_QUARANTINED")
         hard_no_go.append("PROMOTION_QUARANTINED")
+    elif not paper_allowed:
+        failed.append("MODEL_NOT_PROMOTED_FOR_PAPER")
+        insufficient_codes.append("MODEL_NOT_PROMOTED_FOR_PAPER")
 
     if settled_count < policy.minimum_burn_in_trades:
         failed.append("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT")
+        insufficient_codes.append("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT")
+        if settled_count == 0 or realized_brier is None or prob_sample_count < settled_count:
+            failed.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
+            insufficient_codes.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
     else:
         if realized_pnl <= 0.0:
             failed.append("BURN_IN_EXPECTANCY_NOT_POSITIVE")
             hard_no_go.append("BURN_IN_EXPECTANCY_NOT_POSITIVE")
-        if realized_brier is not None and realized_brier >= policy.maximum_realized_brier:
+        if realized_brier is None or prob_sample_count < settled_count:
+            failed.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
+            insufficient_codes.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
+        elif realized_brier >= policy.maximum_realized_brier:
             failed.append("BURN_IN_BRIER_NOT_BETTER_THAN_RANDOM")
             hard_no_go.append("BURN_IN_BRIER_NOT_BETTER_THAN_RANDOM")
 
-    if max_dd > policy.maximum_drawdown_usdc:
+    effective_dd = max_dd if settled_count > 0 else bucket_max_dd
+    if effective_dd > policy.maximum_drawdown_usdc:
         failed.append("BURN_IN_DRAWDOWN_EXCEEDED")
         hard_no_go.append("BURN_IN_DRAWDOWN_EXCEEDED")
 
     if hard_no_go:
         verdict = "NO_GO"
-    elif failed:
-        verdict = "ACCUMULATING"
+    elif insufficient_codes or failed:
+        verdict = "INSUFFICIENT_EVIDENCE"
     else:
         verdict = "GO_PAPER_CANDIDATE"
 
     def _gate(name: str, codes: tuple[str, ...], evidence: str) -> dict[str, str]:
-        return {
-            "gate": name,
-            "result": "FAIL" if any(c in failed for c in codes) else "PASS",
-            "evidence": evidence,
-        }
+        if any(c in hard_no_go for c in codes):
+            result = "FAIL"
+        elif any(c in insufficient_codes for c in codes):
+            result = "INSUFFICIENT_EVIDENCE"
+        elif any(c in failed for c in codes):
+            result = "FAIL"
+        else:
+            result = "PASS"
+        return {"gate": name, "result": result, "evidence": evidence}
 
     gate_table = (
         _gate(
@@ -485,31 +547,40 @@ def _audit_single_asset(
                 "V2_ARTIFACT_TAMPERED_OR_INVALID",
                 "V2_ARTIFACT_MISSING",
                 "V2_ARTIFACT_NOT_GO",
+                "V2_ARTIFACT_CLOB_BENCHMARK_MISSING",
+                "V2_ARTIFACT_CLOB_COVERAGE_INSUFFICIENT",
                 "V2_ARTIFACT_DOES_NOT_BEAT_CLOB",
             ),
             f"status={artifact_status}, "
             f"go={None if v2_artifact is None else v2_artifact.go_verdict}, "
-            f"skill={_fmt_opt(brier_skill)}",
+            f"clob_brier={_fmt_opt(clob_brier)}, skill={_fmt_opt(brier_skill)}",
         ),
         _gate(
             "Promotion Integrity",
-            ("PROMOTION_QUARANTINED",),
+            ("PROMOTION_QUARANTINED", "MODEL_NOT_PROMOTED_FOR_PAPER"),
             f"state={gov_state}, perm={exec_perm}, reason={promo_reason}",
         ),
         _gate(
             "Burn-In Settled Sample",
             ("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT",),
-            f"settled={settled_count}>={policy.minimum_burn_in_trades}",
+            f"attributed_settled={settled_count}>={policy.minimum_burn_in_trades}, "
+            f"excluded={excluded_count}",
         ),
         _gate(
             "Burn-In Expectancy & Drawdown",
-            ("BURN_IN_EXPECTANCY_NOT_POSITIVE", "BURN_IN_DRAWDOWN_EXCEEDED"),
-            f"pnl={realized_pnl:+.4f}, max_dd={max_dd:.4f}<={policy.maximum_drawdown_usdc:.2f}",
+            (
+                "BURN_IN_EXPECTANCY_NOT_POSITIVE",
+                "BURN_IN_DRAWDOWN_EXCEEDED",
+                "BURN_IN_SETTLED_SAMPLE_INSUFFICIENT",
+            ),
+            f"pnl={realized_pnl:+.4f}, "
+            f"max_dd={effective_dd:.4f}<={policy.maximum_drawdown_usdc:.2f}",
         ),
         _gate(
             "Burn-In Calibration (Brier)",
-            ("BURN_IN_BRIER_NOT_BETTER_THAN_RANDOM",),
-            f"brier={_fmt_opt(realized_brier)}<{policy.maximum_realized_brier:.2f}",
+            ("BURN_IN_BRIER_NOT_BETTER_THAN_RANDOM", "BURN_IN_PROBABILITY_EVIDENCE_MISSING"),
+            f"brier={_fmt_opt(realized_brier)}<{policy.maximum_realized_brier:.2f} "
+            f"(prob_samples={prob_sample_count}/{settled_count})",
         ),
     )
 
@@ -529,7 +600,7 @@ def _audit_single_asset(
         artifact_checksum=None if v2_artifact is None else v2_artifact.artifact_checksum,
         offline_go_verdict=None if v2_artifact is None else v2_artifact.go_verdict,
         winner_brier=_opt_float(bench.get("winner_brier")),
-        clob_brier=_opt_float(bench.get("clob_brier")),
+        clob_brier=clob_brier,
         brier_skill_vs_clob=brier_skill,
         logloss_delta_vs_clob=ll_delta,
         offline_realized_ev=_opt_float(bench.get("offline_realized_ev")),
@@ -550,13 +621,16 @@ def _audit_single_asset(
         total_staked_usdc=total_staked,
         roi=roi,
         mean_kelly_applied_fraction=mean_kelly,
-        max_drawdown_usdc=max_dd,
+        max_drawdown_usdc=effective_dd,
         profit_factor=pf,
         realized_brier=realized_brier,
         realized_log_loss=realized_ll,
         top_abstain_reasons=top_abstains,
         gate_table=gate_table,
         failed_gates=tuple(failed),
+        excluded_trade_count=excluded_count,
+        excluded_trade_reasons=excluded_reasons,
+        probability_sample_count=prob_sample_count,
     )
 
 
@@ -578,6 +652,8 @@ def _read_artifact_benchmarks(artifact: FiveMinRuntimeArtifact) -> dict[str, obj
         out["brier_skill_vs_clob"] = winner.get("brier_skill_vs_clob")
         out["logloss_delta_vs_clob"] = winner.get("logloss_delta_vs_clob")
         out["offline_realized_ev"] = winner.get("realized_after_cost_ev")
+        out["matched_clob_count"] = winner.get("matched_clob_count")
+        out["clob_coverage"] = winner.get("clob_coverage")
     if isinstance(clob, dict):
         out["clob_brier"] = clob.get("brier")
     return out
@@ -650,31 +726,13 @@ def _read_corpus_5m_stats(corpus_path: Path) -> dict[str, dict[str, object]]:
     return out
 
 
-def _read_paper_5m_stats(paper_path: Path) -> dict[str, dict[str, object]]:
-    def _empty() -> dict[str, object]:
-        return {
-            "settled_trade_count": 0,
-            "open_trade_count": 0,
-            "win_count": 0,
-            "loss_count": 0,
-            "win_rate": None,
-            "underdog_trade_count": 0,
-            "underdog_win_rate": None,
-            "underdog_realized_pnl": 0.0,
-            "realized_pnl_usdc": 0.0,
-            "total_staked_usdc": 0.0,
-            "roi": None,
-            "mean_kelly_applied_fraction": None,
-            "max_drawdown_usdc": 0.0,
-            "profit_factor": None,
-            "realized_brier": None,
-            "realized_log_loss": None,
-            "top_abstain_reasons": [],
-        }
-
-    result = {asset.value: _empty() for asset in Asset}
+def _read_paper_5m_rows(
+    paper_path: Path,
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, Counter[str]]]:
+    trades_by_asset: dict[str, list[dict[str, object]]] = {asset.value: [] for asset in Asset}
+    abstains_by_asset: dict[str, Counter[str]] = {asset.value: Counter() for asset in Asset}
     if not paper_path.exists():
-        return result
+        return trades_by_asset, abstains_by_asset
     uri = f"file:{paper_path.resolve().as_posix()}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as conn:
@@ -702,126 +760,202 @@ def _read_paper_5m_stats(paper_path: Path) -> dict[str, dict[str, object]]:
                 ("DIRECTIONAL_EDGE", Horizon.FIVE_MINUTES.value),
             ).fetchall()
     except sqlite3.OperationalError:
-        return result
+        return trades_by_asset, abstains_by_asset
 
-    trades_by_asset: dict[str, list[sqlite3.Row]] = {asset.value: [] for asset in Asset}
     for row in trade_rows:
         key = str(row["asset"])
         if key in trades_by_asset:
-            trades_by_asset[key].append(row)
-
-    abstains_by_asset: dict[str, Counter[str]] = {asset.value: Counter() for asset in Asset}
+            trades_by_asset[key].append(dict(row))
     for row in abstain_rows:
         key = str(row["asset"])
         if key in abstains_by_asset:
             abstains_by_asset[key][str(row["reason"])] += 1
+    return trades_by_asset, abstains_by_asset
 
-    for asset in Asset:
-        rows = trades_by_asset[asset.value]
-        open_count = 0
-        pnls: list[float] = []
-        stakes: list[float] = []
-        wins = 0
-        losses = 0
-        underdog_count = 0
-        underdog_wins = 0
-        underdog_pnl = 0.0
-        kelly_fracs: list[float] = []
-        brier_terms: list[float] = []
-        ll_terms: list[float] = []
 
-        for row in rows:
-            status = str(row["status"]).upper()
-            payload = _safe_json(row["payload_json"])
-            kelly_f = _opt_float(payload.get("kelly_applied_fraction"))
-            if kelly_f is not None:
-                kelly_fracs.append(kelly_f)
-            if status != "SETTLED" and row["settled_win_loss"] is None:
-                if status == "OPEN":
-                    open_count += 1
-                continue
+def _trade_attribution_exclusion_reason(
+    row: dict[str, object],
+    payload: dict[str, object],
+    *,
+    v2_artifact: FiveMinRuntimeArtifact | None,
+    promo_decision: ModelGovernanceDecision | None,
+) -> str | None:
+    """Return an explicit exclusion reason if a trade cannot be attributed to the active model."""
 
-            win_loss = str(row["settled_win_loss"] or payload.get("win_loss") or "").upper()
-            pnl = _opt_float(row["settled_pnl"])
-            if pnl is None:
-                pnl = _opt_float(payload.get("realized_paper_pnl")) or 0.0
-            stake = _opt_float(row["settled_cost_basis"])
-            if stake is None:
-                stake = (
-                    _opt_float(payload.get("cost_basis_usdc"))
-                    or _opt_float(payload.get("stake"))
-                    or 0.0
-                )
+    if v2_artifact is None:
+        return "NO_ACTIVE_V2_ARTIFACT"
+    trade_checksum = payload.get("model_artifact_checksum")
+    if not isinstance(trade_checksum, str) or not trade_checksum.strip():
+        return "MISSING_ARTIFACT_CHECKSUM"
+    if trade_checksum.strip() != v2_artifact.artifact_checksum:
+        return "ARTIFACT_CHECKSUM_MISMATCH"
 
-            pnls.append(pnl)
-            stakes.append(max(0.0, stake))
-            won = win_loss == "WIN" or (win_loss == "" and pnl > 0.0)
+    trade_model = payload.get("model_version")
+    if isinstance(trade_model, str) and trade_model.strip() and trade_model != v2_artifact.model_id:
+        return "MODEL_VERSION_MISMATCH"
+
+    if promo_decision is not None and promo_decision.promotion_id is not None:
+        trade_promo = payload.get("promotion_id")
+        if not isinstance(trade_promo, str) or not trade_promo.strip():
+            return "MISSING_PROMOTION_ID"
+        if trade_promo.strip() != promo_decision.promotion_id:
+            return "PROMOTION_ID_MISMATCH"
+
+    policy_obj = payload.get("decision_policy")
+    if not isinstance(policy_obj, dict):
+        return "MISSING_DECISION_POLICY"
+    trade_edge = _opt_float(policy_obj.get("min_net_edge"))
+    trade_buf = _opt_float(policy_obj.get("uncertainty_buffer"))
+    if (
+        trade_edge is None
+        or trade_buf is None
+        or abs(trade_edge - v2_artifact.min_net_edge) > 1e-6
+        or abs(trade_buf - v2_artifact.uncertainty_buffer) > 1e-6
+    ):
+        return "DECISION_POLICY_MISMATCH"
+
+    trade_ts = _parse_iso_utc(payload.get("decision_at") or row.get("observed_at"))
+    if trade_ts is None:
+        return "MISSING_TRADE_TIMESTAMP"
+    freeze_cutoff = v2_artifact.trained_through
+    if promo_decision is not None and promo_decision.promoted_at is not None:
+        freeze_cutoff = max(freeze_cutoff, promo_decision.promoted_at)
+    if trade_ts <= freeze_cutoff:
+        return "BEFORE_MODEL_FREEZE_OR_PROMOTION"
+
+    return None
+
+
+def _aggregate_attributed_paper_stats(
+    *,
+    rows: list[dict[str, object]],
+    abstains: Counter[str],
+    v2_artifact: FiveMinRuntimeArtifact | None,
+    promo_decision: ModelGovernanceDecision | None,
+) -> dict[str, object]:
+    open_count = 0
+    pnls: list[float] = []
+    bucket_pnls: list[float] = []
+    stakes: list[float] = []
+    wins = 0
+    losses = 0
+    underdog_count = 0
+    underdog_wins = 0
+    underdog_pnl = 0.0
+    kelly_fracs: list[float] = []
+    brier_terms: list[float] = []
+    ll_terms: list[float] = []
+    excluded_reasons: Counter[str] = Counter()
+
+    for row in rows:
+        status = str(row["status"]).upper()
+        payload = _safe_json(row["payload_json"])
+        is_settled = status == "SETTLED" or row["settled_win_loss"] is not None
+        raw_pnl = _opt_float(row["settled_pnl"])
+        if raw_pnl is None:
+            raw_pnl = _opt_float(payload.get("realized_paper_pnl")) or 0.0
+        if is_settled:
+            bucket_pnls.append(raw_pnl)
+
+        exclusion = _trade_attribution_exclusion_reason(
+            row,
+            payload,
+            v2_artifact=v2_artifact,
+            promo_decision=promo_decision,
+        )
+        if exclusion is not None:
+            excluded_reasons[exclusion] += 1
+            continue
+
+        kelly_f = _opt_float(payload.get("kelly_applied_fraction"))
+        if kelly_f is not None:
+            kelly_fracs.append(kelly_f)
+        if not is_settled:
+            if status == "OPEN":
+                open_count += 1
+            continue
+
+        win_loss = str(row["settled_win_loss"] or payload.get("win_loss") or "").upper()
+        pnl = raw_pnl
+        stake = _opt_float(row["settled_cost_basis"])
+        if stake is None:
+            stake = (
+                _opt_float(payload.get("cost_basis_usdc"))
+                or _opt_float(payload.get("stake"))
+                or 0.0
+            )
+
+        pnls.append(pnl)
+        stakes.append(max(0.0, stake))
+        won = win_loss == "WIN" or (win_loss == "" and pnl > 0.0)
+        if won:
+            wins += 1
+        else:
+            losses += 1
+
+        is_underdog = bool(payload.get("underdog_selected"))
+        side = str(row["side"]).upper()
+        p_up = _opt_float(payload.get("p_up"))
+        if not is_underdog and p_up is not None:
+            selected_p = p_up if side == "UP" else (1.0 - p_up)
+            is_underdog = selected_p < 0.50
+        if is_underdog:
+            underdog_count += 1
+            underdog_pnl += pnl
             if won:
-                wins += 1
+                underdog_wins += 1
+
+        if p_up is not None and 0.0 <= p_up <= 1.0:
+            winning_side = str(row["settled_winning_side"] or "").upper()
+            if winning_side in {"UP", "DOWN"}:
+                y_up = 1.0 if winning_side == "UP" else 0.0
             else:
-                losses += 1
+                y_up = 1.0 if ((side == "UP" and won) or (side == "DOWN" and not won)) else 0.0
+            brier_terms.append((p_up - y_up) ** 2)
+            clipped = min(1.0 - _NEAR_ZERO, max(_NEAR_ZERO, p_up))
+            ll_terms.append(
+                -(y_up * math.log(clipped) + (1.0 - y_up) * math.log(1.0 - clipped))
+            )
 
-            is_underdog = bool(payload.get("underdog_selected"))
-            side = str(row["side"]).upper()
-            p_up = _opt_float(payload.get("p_up"))
-            if not is_underdog and p_up is not None:
-                selected_p = p_up if side == "UP" else (1.0 - p_up)
-                is_underdog = selected_p < 0.50
-            if is_underdog:
-                underdog_count += 1
-                underdog_pnl += pnl
-                if won:
-                    underdog_wins += 1
+    settled = len(pnls)
+    total_pnl = sum(pnls)
+    total_staked = sum(stakes)
+    gross_wins = sum(val for val in pnls if val > 0.0)
+    gross_losses = sum(-val for val in pnls if val < 0.0)
+    pf: float | None = None
+    if settled > 0:
+        if gross_losses > _NEAR_ZERO:
+            pf = gross_wins / gross_losses
+        elif gross_wins > _NEAR_ZERO:
+            pf = 999.0
+        else:
+            pf = 0.0
 
-            # Realized Brier & LogLoss on UP probability
-            if p_up is not None and 0.0 <= p_up <= 1.0:
-                winning_side = str(row["settled_winning_side"] or "").upper()
-                if winning_side in {"UP", "DOWN"}:
-                    y_up = 1.0 if winning_side == "UP" else 0.0
-                else:
-                    y_up = 1.0 if ((side == "UP" and won) or (side == "DOWN" and not won)) else 0.0
-                brier_terms.append((p_up - y_up) ** 2)
-                clipped = min(1.0 - _NEAR_ZERO, max(_NEAR_ZERO, p_up))
-                ll_terms.append(
-                    -(y_up * math.log(clipped) + (1.0 - y_up) * math.log(1.0 - clipped))
-                )
-
-        settled = len(pnls)
-        total_pnl = sum(pnls)
-        total_staked = sum(stakes)
-        gross_wins = sum(val for val in pnls if val > 0.0)
-        gross_losses = sum(-val for val in pnls if val < 0.0)
-        pf: float | None = None
-        if settled > 0:
-            if gross_losses > _NEAR_ZERO:
-                pf = gross_wins / gross_losses
-            elif gross_wins > _NEAR_ZERO:
-                pf = 999.0
-            else:
-                pf = 0.0
-
-        result[asset.value] = {
-            "settled_trade_count": settled,
-            "open_trade_count": open_count,
-            "win_count": wins,
-            "loss_count": losses,
-            "win_rate": (wins / settled) if settled else None,
-            "underdog_trade_count": underdog_count,
-            "underdog_win_rate": (underdog_wins / underdog_count) if underdog_count else None,
-            "underdog_realized_pnl": underdog_pnl,
-            "realized_pnl_usdc": total_pnl,
-            "total_staked_usdc": total_staked,
-            "roi": (total_pnl / total_staked) if total_staked > _NEAR_ZERO else None,
-            "mean_kelly_applied_fraction": (
-                sum(kelly_fracs) / len(kelly_fracs) if kelly_fracs else None
-            ),
-            "max_drawdown_usdc": _max_drawdown(pnls),
-            "profit_factor": pf,
-            "realized_brier": (sum(brier_terms) / len(brier_terms)) if brier_terms else None,
-            "realized_log_loss": (sum(ll_terms) / len(ll_terms)) if ll_terms else None,
-            "top_abstain_reasons": abstains_by_asset[asset.value].most_common(5),
-        }
-    return result
+    return {
+        "settled_trade_count": settled,
+        "open_trade_count": open_count,
+        "excluded_trade_count": sum(excluded_reasons.values()),
+        "excluded_trade_reasons": dict(sorted(excluded_reasons.items())),
+        "probability_sample_count": len(brier_terms),
+        "win_count": wins,
+        "loss_count": losses,
+        "win_rate": (wins / settled) if settled else None,
+        "underdog_trade_count": underdog_count,
+        "underdog_win_rate": (underdog_wins / underdog_count) if underdog_count else None,
+        "underdog_realized_pnl": underdog_pnl,
+        "realized_pnl_usdc": total_pnl,
+        "total_staked_usdc": total_staked,
+        "roi": (total_pnl / total_staked) if total_staked > _NEAR_ZERO else None,
+        "mean_kelly_applied_fraction": (
+            sum(kelly_fracs) / len(kelly_fracs) if kelly_fracs else None
+        ),
+        "max_drawdown_usdc": _max_drawdown(pnls),
+        "bucket_max_drawdown_usdc": _max_drawdown(bucket_pnls),
+        "profit_factor": pf,
+        "realized_brier": (sum(brier_terms) / len(brier_terms)) if brier_terms else None,
+        "realized_log_loss": (sum(ll_terms) / len(ll_terms)) if ll_terms else None,
+        "top_abstain_reasons": abstains.most_common(5),
+    }
 
 
 def _max_drawdown(pnls: list[float]) -> float:
@@ -851,6 +985,25 @@ def _opt_float(raw: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return val if math.isfinite(val) else None
+
+
+def _opt_int(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _fmt_opt(value: float | None) -> str:

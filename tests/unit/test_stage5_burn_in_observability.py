@@ -144,6 +144,9 @@ def _seed_settled_trades(
     asset: Asset,
     count: int,
     losing_streak: bool = False,
+    artifact_checksum: str | None = None,
+    promotion_id: str | None = None,
+    model_version: str | None = None,
 ) -> None:
     base_ts = datetime(2026, 7, 6, 0, 0, tzinfo=UTC)
     for idx in range(count):
@@ -169,6 +172,29 @@ def _seed_settled_trades(
             stake = "1.60"
             pnl = "1.00" if won else "-1.60"
 
+        payload: dict[str, object] = {
+            "side": side,
+            "p_up": p_up,
+            "stake": stake,
+            "cost_basis_usdc": stake,
+            "realized_paper_pnl": pnl,
+            "win_loss": "WIN" if won else "LOSS",
+            "underdog_selected": is_underdog,
+            "kelly_applied_fraction": "0.042000",
+            "kelly_target_stake_usdc": stake,
+            "real_order_submission": False,
+        }
+        if artifact_checksum is not None:
+            payload["model_artifact_checksum"] = artifact_checksum
+            payload["decision_policy"] = {
+                "min_net_edge": "0.03",
+                "uncertainty_buffer": "0.01",
+            }
+        if promotion_id is not None:
+            payload["promotion_id"] = promotion_id
+        if model_version is not None:
+            payload["model_version"] = model_version
+
         paper.save_trade_snapshot(
             trade_id=f"tr-{asset.value.lower()}-{idx:03d}",
             decision_id=f"dec-{asset.value.lower()}-{idx:03d}",
@@ -179,18 +205,7 @@ def _seed_settled_trades(
             side=side,
             status="SETTLED",
             observed_at=ts,
-            payload={
-                "side": side,
-                "p_up": p_up,
-                "stake": stake,
-                "cost_basis_usdc": stake,
-                "realized_paper_pnl": pnl,
-                "win_loss": "WIN" if won else "LOSS",
-                "underdog_selected": is_underdog,
-                "kelly_applied_fraction": "0.042000",
-                "kelly_target_stake_usdc": stake,
-                "real_order_submission": False,
-            },
+            payload=payload,
         )
 
 
@@ -227,7 +242,15 @@ def test_four_asset_burn_in_audit_and_cli_report(tmp_path: Path) -> None:
             reason="GO_VERIFIED",
         ),
     )
-    _seed_settled_trades(paper, asset=Asset.BTC, count=24, losing_streak=False)
+    _seed_settled_trades(
+        paper,
+        asset=Asset.BTC,
+        count=24,
+        losing_streak=False,
+        artifact_checksum=str(btc_payload["artifact_checksum"]),
+        promotion_id="promo-btc-burn",
+        model_version=str(btc_payload["model_id"]),
+    )
     paper.save_abstain(
         abstain_id="abs-btc-1",
         strategy="DIRECTIONAL_EDGE",
@@ -239,17 +262,24 @@ def test_four_asset_burn_in_audit_and_cli_report(tmp_path: Path) -> None:
         observed_at=NOW,
     )
 
-    # ETH: Valid GO artifact, but only 5 settled trades -> ACCUMULATING
+    # ETH: Valid GO artifact, but only 5 settled trades -> INSUFFICIENT_EVIDENCE
     _seed_v2_corpus(corpus, asset=Asset.ETH, count=35)
-    _write_v2_artifact(art_dir, asset=Asset.ETH, go_verdict="GO")
-    _seed_settled_trades(paper, asset=Asset.ETH, count=5, losing_streak=False)
+    _, eth_payload = _write_v2_artifact(art_dir, asset=Asset.ETH, go_verdict="GO")
+    _seed_settled_trades(
+        paper,
+        asset=Asset.ETH,
+        count=5,
+        losing_streak=False,
+        artifact_checksum=str(eth_payload["artifact_checksum"]),
+        model_version=str(eth_payload["model_id"]),
+    )
 
     # SOL: Tampered artifact + heavy drawdown (> $6) -> NO_GO
     _seed_v2_corpus(corpus, asset=Asset.SOL, count=35)
     _write_v2_artifact(art_dir, asset=Asset.SOL, go_verdict="GO", tamper=True)
     _seed_settled_trades(paper, asset=Asset.SOL, count=6, losing_streak=True)
 
-    # XRP: No data yet -> ACCUMULATING
+    # XRP: No data yet -> INSUFFICIENT_EVIDENCE
 
     report = run_5m_burn_in_audit(
         data_dir=data_dir,
@@ -261,7 +291,7 @@ def test_four_asset_burn_in_audit_and_cli_report(tmp_path: Path) -> None:
     assert report.schema_version == FIVE_MIN_BURN_IN_SCHEMA_VERSION
     assert report.overall_verdict == "PARTIAL_GO_PAPER_CANDIDATE"
     assert report.ready_assets == ("BTC",)
-    assert set(report.accumulating_assets) == {"ETH", "XRP"}
+    assert set(report.insufficient_evidence_assets) == {"ETH", "XRP"}
     assert report.no_go_assets == ("SOL",)
 
     btc = report.assets["BTC"]
@@ -277,7 +307,7 @@ def test_four_asset_burn_in_audit_and_cli_report(tmp_path: Path) -> None:
     assert btc.top_abstain_reasons == (("SPREAD_TOO_WIDE", 1),)
 
     eth = report.assets["ETH"]
-    assert eth.verdict == "ACCUMULATING"
+    assert eth.verdict == "INSUFFICIENT_EVIDENCE"
     assert "BURN_IN_SETTLED_SAMPLE_INSUFFICIENT" in eth.failed_gates
 
     sol = report.assets["SOL"]
@@ -346,7 +376,15 @@ def test_dashboard_builders_expose_stage5_v2_promotion_underdog_and_kelly(
             reason="GO_VERIFIED",
         ),
     )
-    _seed_settled_trades(paper, asset=Asset.BTC, count=24, losing_streak=False)
+    _seed_settled_trades(
+        paper,
+        asset=Asset.BTC,
+        count=24,
+        losing_streak=False,
+        artifact_checksum=str(btc_payload["artifact_checksum"]),
+        promotion_id="promo-dash-btc",
+        model_version=str(btc_payload["model_id"]),
+    )
 
     shadow.append_event(
         event_id="ev-btc-dir-1",
