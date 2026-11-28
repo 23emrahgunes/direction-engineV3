@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -69,11 +70,14 @@ REGULARIZATION_GRID: Final = (
 )
 DEFAULT_MIN_NET_EDGE: Final = 0.03
 DEFAULT_UNCERTAINTY_BUFFER: Final = 0.01
+DEFAULT_CHECKPOINT_TOLERANCE_SECONDS: Final = 12.0
 MINIMUM_FINAL_HOLDOUT_CONDITIONS: Final = 30
+MINIMUM_FOLD_VALIDATION_CONDITIONS: Final = 5
 MINIMUM_PRICING_COVERAGE: Final = 0.30
 MAXIMUM_ACCEPTABLE_ECE: Final = 0.08
 MINIMUM_OPTIONAL_FEATURE_COVERAGE: Final = 0.80
 BOOTSTRAP_RESAMPLES: Final = 500
+MINIMUM_BOOTSTRAP_POSITIVE_EV_FRACTION: Final = 0.65
 _NEAR_ZERO: Final = 1e-12
 _PROB_EPS: Final = 1e-6
 
@@ -193,6 +197,13 @@ class TwoSidedMetrics:
     replay_pnl: float | None
     maximum_drawdown: float | None
     profit_factor: float | None
+    matched_clob_count: int = 0
+    excluded_from_clob_count: int = 0
+    clob_coverage: float = 0.0
+    matched_model_brier: float | None = None
+    matched_model_log_loss: float | None = None
+    matched_clob_brier: float | None = None
+    matched_clob_log_loss: float | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -208,6 +219,13 @@ class TwoSidedMetrics:
             "empirical_up_rate": self.empirical_up_rate,
             "brier_skill_vs_clob": self.brier_skill_vs_clob,
             "logloss_delta_vs_clob": self.logloss_delta_vs_clob,
+            "matched_clob_count": self.matched_clob_count,
+            "excluded_from_clob_count": self.excluded_from_clob_count,
+            "clob_coverage": self.clob_coverage,
+            "matched_model_brier": self.matched_model_brier,
+            "matched_model_log_loss": self.matched_model_log_loss,
+            "matched_clob_brier": self.matched_clob_brier,
+            "matched_clob_log_loss": self.matched_clob_log_loss,
             "pricing_coverage": self.pricing_coverage,
             "trade_count": self.trade_count,
             "trade_rate": self.trade_rate,
@@ -231,10 +249,16 @@ class BootstrapUncertainty:
     replay_pnl_p05: float | None
     replay_pnl_p50: float | None
     replay_pnl_p95: float | None
+    method: str = "circular_block_bootstrap"
+    block_length: int = 1
+    positive_ev_fraction: float | None = None
+    seed: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
             "status": self.status,
+            "method": self.method,
+            "block_length": self.block_length,
             "resamples": self.resamples,
             "trade_count": self.trade_count,
             "realized_ev_p05": self.realized_ev_p05,
@@ -243,6 +267,8 @@ class BootstrapUncertainty:
             "replay_pnl_p05": self.replay_pnl_p05,
             "replay_pnl_p50": self.replay_pnl_p50,
             "replay_pnl_p95": self.replay_pnl_p95,
+            "positive_ev_fraction": self.positive_ev_fraction,
+            "seed": self.seed,
         }
 
 
@@ -316,6 +342,10 @@ class FiveMinFoldSummary:
     base_log_loss: float
     clob_brier: float | None
     clob_log_loss: float | None
+    challenger_matched_clob_brier: float | None = None
+    challenger_matched_clob_log_loss: float | None = None
+    matched_clob_count: int = 0
+    excluded_from_clob_count: int = 0
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -331,6 +361,10 @@ class FiveMinFoldSummary:
             "base_log_loss": self.base_log_loss,
             "clob_brier": self.clob_brier,
             "clob_log_loss": self.clob_log_loss,
+            "challenger_matched_clob_brier": self.challenger_matched_clob_brier,
+            "challenger_matched_clob_log_loss": self.challenger_matched_clob_log_loss,
+            "matched_clob_count": self.matched_clob_count,
+            "excluded_from_clob_count": self.excluded_from_clob_count,
         }
 
 
@@ -581,8 +615,9 @@ def evaluate_two_sided(
     clob_brier: float | None = None,
     clob_log_loss: float | None = None,
 ) -> TwoSidedMetrics:
-    """Evaluate calibration and two-sided (including underdog) edge-filtered PnL."""
+    """Evaluate calibration, matched-subset CLOB skill, and two-sided edge-filtered PnL."""
 
+    del clob_brier, clob_log_loss  # Always compute matched skill on exact paired examples (F11).
     if not examples or len(examples) != len(probabilities):
         raise ValueError("examples and probabilities must be non-empty and equal length")
     labels = tuple(1.0 if ex.outcome_up else 0.0 for ex in examples)
@@ -594,6 +629,41 @@ def evaluate_two_sided(
         1 for p, ex in zip(probabilities, examples, strict=True) if (p >= 0.5) is ex.outcome_up
     ) / len(examples)
     ece = _ece(probabilities, labels)
+
+    # F11: Exact matched-subset comparison on identical (condition_id, target, observed_at) rows.
+    matched_model_brier_sum = 0.0
+    matched_model_ll_sum = 0.0
+    matched_clob_brier_sum = 0.0
+    matched_clob_ll_sum = 0.0
+    matched_clob_count = 0
+    for ex, p_up, y in zip(examples, probabilities, labels, strict=True):
+        clob_p = ex.valuation.implied_p_up_mid
+        if clob_p is not None and 0.0 < clob_p < 1.0:
+            matched_clob_count += 1
+            matched_model_brier_sum += (p_up - y) ** 2
+            matched_model_ll_sum += _log_loss(p_up, y)
+            matched_clob_brier_sum += (clob_p - y) ** 2
+            matched_clob_ll_sum += _log_loss(clob_p, y)
+
+    excluded_from_clob_count = len(examples) - matched_clob_count
+    clob_coverage = matched_clob_count / len(examples)
+    matched_model_brier: float | None = None
+    matched_model_log_loss: float | None = None
+    matched_clob_brier: float | None = None
+    matched_clob_log_loss: float | None = None
+    brier_skill: float | None = None
+    logloss_delta: float | None = None
+    if matched_clob_count > 0:
+        mm_brier = matched_model_brier_sum / matched_clob_count
+        mm_ll = matched_model_ll_sum / matched_clob_count
+        mc_brier = matched_clob_brier_sum / matched_clob_count
+        mc_ll = matched_clob_ll_sum / matched_clob_count
+        matched_model_brier = mm_brier
+        matched_model_log_loss = mm_ll
+        matched_clob_brier = mc_brier
+        matched_clob_log_loss = mc_ll
+        brier_skill = 1.0 - (mm_brier / mc_brier) if mc_brier > _NEAR_ZERO else None
+        logloss_delta = mm_ll - mc_ll
 
     priced_count = 0
     trade_pnls: list[float] = []
@@ -634,12 +704,6 @@ def evaluate_two_sided(
             profit_factor = 999.0
         else:
             profit_factor = 0.0
-    brier_skill = (
-        1.0 - (brier / clob_brier)
-        if clob_brier is not None and clob_brier > _NEAR_ZERO
-        else None
-    )
-    logloss_delta = None if clob_log_loss is None else (log_loss - clob_log_loss)
     return TwoSidedMetrics(
         model_name=model_name,
         conditions=len(examples),
@@ -662,6 +726,13 @@ def evaluate_two_sided(
         replay_pnl=sum(trade_pnls) if trade_count else None,
         maximum_drawdown=_maximum_drawdown(trade_pnls) if trade_count else None,
         profit_factor=profit_factor,
+        matched_clob_count=matched_clob_count,
+        excluded_from_clob_count=excluded_from_clob_count,
+        clob_coverage=clob_coverage,
+        matched_model_brier=matched_model_brier,
+        matched_model_log_loss=matched_model_log_loss,
+        matched_clob_brier=matched_clob_brier,
+        matched_clob_log_loss=matched_clob_log_loss,
     )
 
 
@@ -704,22 +775,26 @@ def run_5m_training_pipeline(
         folds = _walk_forward_folds(target_dev)
         if not folds:
             continue
-        dev_examples = tuple(c.examples_by_target[target] for c in target_dev)
-        feature_names = _select_dev_feature_names(dev_examples)
-        families: list[str] = ["L2_LOGISTIC"]
-        if _phi_available(dev_examples):
-            families.append("RESIDUAL_LOGISTIC_ON_PHI")
-        for family in families:
+        for family in ("L2_LOGISTIC", "RESIDUAL_LOGISTIC_ON_PHI"):
             for reg_name, penalty in REGULARIZATION_GRID:
                 family_folds: list[FiveMinFoldSummary] = []
                 for idx, (train_c, val_c) in enumerate(folds, start=1):
+                    # F12: Select features strictly inside each fold's training split.
+                    train_examples = tuple(
+                        c.examples_by_target[target]
+                        for c in train_c
+                        if target in c.examples_by_target
+                    )
+                    if family == "RESIDUAL_LOGISTIC_ON_PHI" and not _phi_available(train_examples):
+                        continue
+                    fold_features = _select_dev_feature_names(train_examples)
                     fold_summary = _evaluate_fold(
                         idx,
                         target,
                         family,
                         reg_name,
                         penalty,
-                        feature_names,
+                        fold_features,
                         train_c,
                         val_c,
                     )
@@ -750,13 +825,17 @@ def run_5m_training_pipeline(
         )
 
     selected_features = _select_dev_feature_names(dev_target_examples)
-    # Keep final rows with all selected features (never fabricate missing values).
+    # F12: Keep final rows with all selected features, and enforce minimum_final_conditions
+    # AFTER checkpoint + feature filtering on unique independent condition_ids + both classes.
     eval_examples = tuple(
         ex for ex in final_target_examples if all(n in ex.feature_map for n in selected_features)
     )
-    if len(eval_examples) < min(minimum_final_conditions, len(final_target_examples)):
+    eval_condition_ids = {ex.condition_id for ex in eval_examples}
+    eval_up = sum(1 for ex in eval_examples if ex.outcome_up)
+    eval_down = len(eval_examples) - eval_up
+    if len(eval_condition_ids) < minimum_final_conditions or eval_up == 0 or eval_down == 0:
         return _insufficient(
-            dataset, f"{prefix}_INSUFFICIENT_EVIDENCE", "FINAL_FEATURE_COVERAGE_INSUFFICIENT"
+            dataset, f"{prefix}_INSUFFICIENT_EVIDENCE", "FINAL_CHECKPOINT_HOLDOUT_INSUFFICIENT"
         )
 
     # Fit both ML families on dev for transparent side-by-side holdout benchmarking.
@@ -775,7 +854,7 @@ def run_5m_training_pipeline(
     if winner_model is None:
         return _insufficient(dataset, f"{prefix}_INSUFFICIENT_EVIDENCE", "FINAL_MODEL_FIT_FAILED")
 
-    # Compute CLOB implied benchmark first so all models get skill scores vs CLOB.
+    # Compute CLOB implied benchmark on its exact matched subset.
     clob_pairs = tuple(
         (ex, ex.valuation.implied_p_up_mid)
         for ex in eval_examples
@@ -783,22 +862,17 @@ def run_5m_training_pipeline(
         and 0.0 < ex.valuation.implied_p_up_mid < 1.0
     )
     benchmarks: dict[str, TwoSidedMetrics] = {}
-    clob_brier: float | None = None
-    clob_log_loss: float | None = None
     clob_coverage = len(clob_pairs) / len(eval_examples)
     if clob_pairs:
         clob_ex = tuple(item[0] for item in clob_pairs)
         clob_probs = tuple(item[1] for item in clob_pairs)
-        clob_metrics = evaluate_two_sided(
+        benchmarks["CLOB_IMPLIED_PROB"] = evaluate_two_sided(
             "CLOB_IMPLIED_PROB",
             clob_ex,
             clob_probs,
             min_net_edge=min_net_edge,
             uncertainty_buffer=uncertainty_buffer,
         )
-        benchmarks["CLOB_IMPLIED_PROB"] = clob_metrics
-        clob_brier = clob_metrics.brier
-        clob_log_loss = clob_metrics.log_loss
 
     base_p = sum(1 for ex in dev_target_examples if ex.outcome_up) / len(dev_target_examples)
     base_metrics = evaluate_two_sided(
@@ -807,8 +881,6 @@ def run_5m_training_pipeline(
         tuple(base_p for _ in eval_examples),
         min_net_edge=min_net_edge,
         uncertainty_buffer=uncertainty_buffer,
-        clob_brier=clob_brier,
-        clob_log_loss=clob_log_loss,
     )
     benchmarks["BASE_RATE"] = base_metrics
 
@@ -824,8 +896,6 @@ def run_5m_training_pipeline(
             tuple(item[1] for item in phi_pairs),
             min_net_edge=min_net_edge,
             uncertainty_buffer=uncertainty_buffer,
-            clob_brier=clob_brier,
-            clob_log_loss=clob_log_loss,
         )
 
     if l2_model is not None:
@@ -837,8 +907,6 @@ def run_5m_training_pipeline(
                 l2_probs,
                 min_net_edge=min_net_edge,
                 uncertainty_buffer=uncertainty_buffer,
-                clob_brier=clob_brier,
-                clob_log_loss=clob_log_loss,
             )
 
     if res_model is not None:
@@ -850,8 +918,6 @@ def run_5m_training_pipeline(
                 res_probs,
                 min_net_edge=min_net_edge,
                 uncertainty_buffer=uncertainty_buffer,
-                clob_brier=clob_brier,
-                clob_log_loss=clob_log_loss,
             )
 
     winner_metrics = benchmarks.get(sel_family)
@@ -878,8 +944,14 @@ def run_5m_training_pipeline(
         clob=benchmarks.get("CLOB_IMPLIED_PROB"),
         clob_coverage=clob_coverage,
         folds=winner_folds,
+        uncertainty=uncertainty,
     )
-    if "INSUFFICIENT_ECONOMIC_PRICING_COVERAGE" in failed_gates:
+    insufficient_codes = {
+        "INSUFFICIENT_ECONOMIC_PRICING_COVERAGE",
+        "INSUFFICIENT_CLOB_BENCHMARK_COVERAGE",
+        "BOOTSTRAP_UNCERTAINTY_INSUFFICIENT_TRADES",
+    }
+    if any(code in insufficient_codes for code in failed_gates):
         verdict = "INSUFFICIENT_EVIDENCE"
         marker = f"{prefix}_INSUFFICIENT_EVIDENCE"
     elif failed_gates:
@@ -900,6 +972,7 @@ def run_5m_training_pipeline(
         min_net_edge=min_net_edge,
         uncertainty_buffer=uncertainty_buffer,
         benchmarks=benchmarks,
+        uncertainty=uncertainty,
         gate_table=gate_table,
         failed_gates=failed_gates,
         verdict=verdict,
@@ -1029,9 +1102,10 @@ def render_5m_benchmark_markdown(result: FiveMinTrainingResult) -> str:
         "",
         "## Final Holdout 3-Way Benchmark Table",
         "",
-        "| Model | Cond | Acc | Brier | LogLoss | ECE | Skill vs CLOB | "
-        "Pricing Cov | Trades | WinRate | Realized EV | Replay PnL | MaxDD | PF |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Cond | Acc | Brier | LogLoss | ECE | Matched CLOB (Excl) | "
+        "Matched Brier vs CLOB | Skill vs CLOB | Pricing Cov | Trades | WinRate | "
+        "Realized EV | Replay PnL | MaxDD | PF |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     order = (
         "BASE_RATE",
@@ -1044,13 +1118,34 @@ def render_5m_benchmark_markdown(result: FiveMinTrainingResult) -> str:
         metrics = result.benchmarks.get(key)
         if metrics is None:
             continue
+        matched_pair = (
+            f"{metrics.matched_model_brier:.5f} / {metrics.matched_clob_brier:.5f}"
+            if metrics.matched_model_brier is not None and metrics.matched_clob_brier is not None
+            else "n/a"
+        )
         lines.append(
             f"| {metrics.model_name} | {metrics.conditions} | {metrics.accuracy:.4f} | "
             f"{metrics.brier:.5f} | {metrics.log_loss:.5f} | {metrics.ece:.4f} | "
-            f"{_fmt_opt(metrics.brier_skill_vs_clob)} | {metrics.pricing_coverage:.2%} | "
-            f"{metrics.trade_count} | {_fmt_opt(metrics.win_rate)} | "
-            f"{_fmt_opt(metrics.realized_after_cost_ev)} | {_fmt_opt(metrics.replay_pnl)} | "
-            f"{_fmt_opt(metrics.maximum_drawdown)} | {_fmt_opt(metrics.profit_factor)} |"
+            f"{metrics.matched_clob_count} ({metrics.excluded_from_clob_count}) | "
+            f"{matched_pair} | {_fmt_opt(metrics.brier_skill_vs_clob)} | "
+            f"{metrics.pricing_coverage:.2%} | {metrics.trade_count} | "
+            f"{_fmt_opt(metrics.win_rate)} | {_fmt_opt(metrics.realized_after_cost_ev)} | "
+            f"{_fmt_opt(metrics.replay_pnl)} | {_fmt_opt(metrics.maximum_drawdown)} | "
+            f"{_fmt_opt(metrics.profit_factor)} |"
+        )
+    if result.uncertainty is not None:
+        unc = result.uncertainty
+        lines.extend(
+            [
+                "",
+                "## Bootstrap Uncertainty",
+                "",
+                f"- Method: `{unc.method}` (block_length=`{unc.block_length}`, "
+                f"resamples=`{unc.resamples}`, trades=`{unc.trade_count}`)",
+                f"- Realized EV (p05 / p50 / p95): `{_fmt_opt(unc.realized_ev_p05)}` / "
+                f"`{_fmt_opt(unc.realized_ev_p50)}` / `{_fmt_opt(unc.realized_ev_p95)}`",
+                f"- Positive EV Resample Fraction: `{_fmt_opt(unc.positive_ev_fraction)}`",
+            ]
         )
     lines.extend(["", "## GO/NO-GO Gates", "", "| Gate | Result | Evidence |", "|---|---|---|"])
     for gate in result.gate_table:
@@ -1110,7 +1205,8 @@ def _evaluate_fold(
         if target in c.examples_by_target
         and all(n in c.examples_by_target[target].feature_map for n in model.feature_names)
     )
-    if not val_examples:
+    min_val_required = max(3, min(MINIMUM_FOLD_VALIDATION_CONDITIONS, len(val_conditions)))
+    if len(val_examples) < min_val_required or not _both_classes(val_examples):
         return None
     probs = _predict_batch(model, cal, val_examples)
     if probs is None:
@@ -1126,17 +1222,33 @@ def _evaluate_fold(
     ch_ll = sum(_log_loss(p, y) for p, y in zip(probs, labels, strict=True)) / len(labels)
     base_brier = sum((base_p - y) ** 2 for y in labels) / len(labels)
     base_ll = sum(_log_loss(base_p, y) for y in labels) / len(labels)
-    clob_pairs = [
-        (ex.valuation.implied_p_up_mid, 1.0 if ex.outcome_up else 0.0)
-        for ex in val_examples
+    # F11: Matched-subset challenger vs CLOB metrics on identical validation examples.
+    matched_triples = [
+        (p_model, ex.valuation.implied_p_up_mid, y)
+        for p_model, ex, y in zip(probs, val_examples, labels, strict=True)
         if ex.valuation.implied_p_up_mid is not None
         and 0.0 < ex.valuation.implied_p_up_mid < 1.0
     ]
+    matched_count = len(matched_triples)
     clob_brier = (
-        sum((p - y) ** 2 for p, y in clob_pairs) / len(clob_pairs) if clob_pairs else None
+        sum((p_clob - y) ** 2 for _, p_clob, y in matched_triples) / matched_count
+        if matched_count
+        else None
     )
     clob_ll = (
-        sum(_log_loss(p, y) for p, y in clob_pairs) / len(clob_pairs) if clob_pairs else None
+        sum(_log_loss(p_clob, y) for _, p_clob, y in matched_triples) / matched_count
+        if matched_count
+        else None
+    )
+    ch_matched_brier = (
+        sum((p_model - y) ** 2 for p_model, _, y in matched_triples) / matched_count
+        if matched_count
+        else None
+    )
+    ch_matched_ll = (
+        sum(_log_loss(p_model, y) for p_model, _, y in matched_triples) / matched_count
+        if matched_count
+        else None
     )
     return FiveMinFoldSummary(
         fold=fold_index,
@@ -1151,6 +1263,10 @@ def _evaluate_fold(
         base_log_loss=base_ll,
         clob_brier=clob_brier,
         clob_log_loss=clob_ll,
+        challenger_matched_clob_brier=ch_matched_brier,
+        challenger_matched_clob_log_loss=ch_matched_ll,
+        matched_clob_count=matched_count,
+        excluded_from_clob_count=len(val_examples) - matched_count,
     )
 
 
@@ -1387,16 +1503,38 @@ def _evaluate_go_gates(
     clob: TwoSidedMetrics | None,
     clob_coverage: float,
     folds: tuple[FiveMinFoldSummary, ...],
+    uncertainty: BootstrapUncertainty | None = None,
 ) -> tuple[tuple[str, ...], tuple[dict[str, str], ...]]:
+    del clob  # F11: Always compare winner against CLOB on the exact matched subset.
     failed: list[str] = []
     if winner.brier >= base.brier:
         failed.append("BRIER_NOT_BETTER_THAN_BASE_RATE")
     if winner.log_loss >= base.log_loss:
         failed.append("LOGLOSS_NOT_BETTER_THAN_BASE_RATE")
-    if clob is not None and clob_coverage >= MINIMUM_PRICING_COVERAGE:
-        beats_clob = (winner.brier < clob.brier) or (winner.log_loss < clob.log_loss)
+
+    # F11: Fail closed if CLOB benchmark coverage is insufficient; otherwise compare matched subset.
+    effective_clob_cov = winner.clob_coverage if winner.conditions > 0 else clob_coverage
+    clob_comparable = (
+        winner.matched_clob_count > 0
+        and effective_clob_cov >= MINIMUM_PRICING_COVERAGE
+        and winner.matched_model_brier is not None
+        and winner.matched_clob_brier is not None
+        and winner.matched_model_log_loss is not None
+        and winner.matched_clob_log_loss is not None
+    )
+    if not clob_comparable:
+        failed.append("INSUFFICIENT_CLOB_BENCHMARK_COVERAGE")
+    else:
+        assert winner.matched_model_brier is not None
+        assert winner.matched_clob_brier is not None
+        assert winner.matched_model_log_loss is not None
+        assert winner.matched_clob_log_loss is not None
+        beats_clob = (winner.matched_model_brier < winner.matched_clob_brier) or (
+            winner.matched_model_log_loss < winner.matched_clob_log_loss
+        )
         if not beats_clob:
             failed.append("DOES_NOT_BEAT_CLOB_IMPLIED_PROB")
+
     if winner.ece > MAXIMUM_ACCEPTABLE_ECE:
         failed.append("CALIBRATION_ECE_TOO_HIGH")
     if winner.pricing_coverage < MINIMUM_PRICING_COVERAGE:
@@ -1407,6 +1545,18 @@ def _evaluate_go_gates(
         or winner.realized_after_cost_ev <= 0.0
     ):
         failed.append("OOS_REALIZED_EV_NOT_POSITIVE")
+
+    # F10: Bootstrap uncertainty explicitly gates GO.
+    if uncertainty is None or uncertainty.status != "OK":
+        failed.append("BOOTSTRAP_UNCERTAINTY_INSUFFICIENT_TRADES")
+    elif (
+        uncertainty.realized_ev_p50 is None
+        or uncertainty.realized_ev_p50 <= 0.0
+        or uncertainty.positive_ev_fraction is None
+        or uncertainty.positive_ev_fraction < MINIMUM_BOOTSTRAP_POSITIVE_EV_FRACTION
+    ):
+        failed.append("BOOTSTRAP_EV_UNCERTAINTY_TOO_HIGH")
+
     if folds:
         positive_folds = sum(
             1
@@ -1419,11 +1569,37 @@ def _evaluate_go_gates(
     def row(name: str, code: str, evidence: str) -> dict[str, str]:
         return {"gate": name, "result": "FAIL" if code in failed else "PASS", "evidence": evidence}
 
-    clob_evidence = (
-        f"brier={winner.brier:.5f} vs clob={clob.brier:.5f}, "
-        f"ll={winner.log_loss:.5f} vs clob={clob.log_loss:.5f}"
-        if clob is not None
-        else "CLOB benchmark unavailable"
+    if clob_comparable:
+        assert winner.matched_model_brier is not None
+        assert winner.matched_clob_brier is not None
+        assert winner.matched_model_log_loss is not None
+        assert winner.matched_clob_log_loss is not None
+        clob_evidence = (
+            f"matched={winner.matched_clob_count} (excl={winner.excluded_from_clob_count}), "
+            f"brier={winner.matched_model_brier:.5f} vs clob={winner.matched_clob_brier:.5f}, "
+            f"ll={winner.matched_model_log_loss:.5f} vs clob={winner.matched_clob_log_loss:.5f}"
+        )
+        clob_gate_code = "DOES_NOT_BEAT_CLOB_IMPLIED_PROB"
+    else:
+        clob_evidence = (
+            f"matched={winner.matched_clob_count}/{winner.conditions} "
+            f"({effective_clob_cov:.2%} < {MINIMUM_PRICING_COVERAGE:.0%})"
+        )
+        clob_gate_code = "INSUFFICIENT_CLOB_BENCHMARK_COVERAGE"
+
+    unc_gate_code = (
+        "BOOTSTRAP_UNCERTAINTY_INSUFFICIENT_TRADES"
+        if "BOOTSTRAP_UNCERTAINTY_INSUFFICIENT_TRADES" in failed
+        else "BOOTSTRAP_EV_UNCERTAINTY_TOO_HIGH"
+    )
+    unc_evidence = (
+        f"method={uncertainty.method}, block={uncertainty.block_length}, "
+        f"p05={_fmt_opt(uncertainty.realized_ev_p05)}, "
+        f"p50={_fmt_opt(uncertainty.realized_ev_p50)}, "
+        f"p95={_fmt_opt(uncertainty.realized_ev_p95)}, "
+        f"pos_frac={_fmt_opt(uncertainty.positive_ev_fraction)}"
+        if uncertainty is not None
+        else "uncertainty unavailable"
     )
     table = (
         row(
@@ -1436,7 +1612,7 @@ def _evaluate_go_gates(
             "LOGLOSS_NOT_BETTER_THAN_BASE_RATE",
             f"{winner.log_loss:.5f} vs {base.log_loss:.5f}",
         ),
-        row("Beats CLOB_IMPLIED_PROB", "DOES_NOT_BEAT_CLOB_IMPLIED_PROB", clob_evidence),
+        row("Beats CLOB_IMPLIED_PROB (matched)", clob_gate_code, clob_evidence),
         row(
             "Calibration ECE",
             "CALIBRATION_ECE_TOO_HIGH",
@@ -1452,6 +1628,7 @@ def _evaluate_go_gates(
             "OOS_REALIZED_EV_NOT_POSITIVE",
             f"trades={winner.trade_count}, ev={_fmt_opt(winner.realized_after_cost_ev)}",
         ),
+        row("Bootstrap EV uncertainty", unc_gate_code, unc_evidence),
         row("Walk-forward stability", "WALK_FORWARD_NOT_STABLE", f"folds={len(folds)}"),
     )
     return tuple(failed), table
@@ -1463,9 +1640,12 @@ def _bootstrap_trade_uncertainty(
     *,
     min_net_edge: float,
     uncertainty_buffer: float,
+    seed: int | None = None,
+    resamples: int = BOOTSTRAP_RESAMPLES,
 ) -> BootstrapUncertainty:
-    trade_pnls: list[float] = []
-    seed_ids: list[str] = []
+    """Seedable circular block bootstrap over chronologically ordered OOS trades (F10)."""
+
+    ordered_trades: list[tuple[datetime, str, float]] = []
     for ex, p_up in zip(examples, probabilities, strict=True):
         if not ex.valuation.both_sides_priced:
             continue
@@ -1478,26 +1658,56 @@ def _bootstrap_trade_uncertainty(
         if best_edge < min_net_edge:
             continue
         cost = ex.valuation.up_all_in_cost if best_up else ex.valuation.down_all_in_cost
-        trade_pnls.append((1.0 - cost) if (ex.outcome_up is best_up) else -cost)
-        seed_ids.append(ex.condition_id)
-    if len(trade_pnls) < 5:
-        return BootstrapUncertainty(
-            "INSUFFICIENT_TRADES", 0, len(trade_pnls), None, None, None, None, None, None
-        )
-    state = int(hashlib.sha256("|".join(seed_ids).encode()).hexdigest()[:16], 16)
+        pnl = (1.0 - cost) if (ex.outcome_up is best_up) else -cost
+        ordered_trades.append((ex.observed_at, ex.condition_id, pnl))
+
+    ordered_trades.sort(key=lambda item: (item[0], item[1]))
+    trade_pnls = [item[2] for item in ordered_trades]
+    seed_ids = [f"{item[1]}@{item[0].isoformat()}" for item in ordered_trades]
     n = len(trade_pnls)
+    if n < 5:
+        return BootstrapUncertainty(
+            status="INSUFFICIENT_TRADES",
+            resamples=0,
+            trade_count=n,
+            realized_ev_p05=None,
+            realized_ev_p50=None,
+            realized_ev_p95=None,
+            replay_pnl_p05=None,
+            replay_pnl_p50=None,
+            replay_pnl_p95=None,
+            method="circular_block_bootstrap",
+            block_length=1,
+            positive_ev_fraction=None,
+            seed=seed,
+        )
+
+    effective_seed = (
+        seed
+        if seed is not None
+        else int(hashlib.sha256("|".join(seed_ids).encode()).hexdigest()[:16], 16)
+    )
+    rng = random.Random(effective_seed)
+    # Circular moving block bootstrap preserves serial dependence across adjacent 5m windows
+    # without edge bias or power-of-two LCG modulo collapse.
+    block_length = max(2, min(n // 2, round(n ** (1.0 / 3.0))))
     ev_samples: list[float] = []
     pnl_samples: list[float] = []
-    for _ in range(BOOTSTRAP_RESAMPLES):
+    for _ in range(resamples):
         total_pnl = 0.0
-        for _ in range(n):
-            state = (6364136223846793005 * state + 1442695040888963407) % (2**64)
-            total_pnl += trade_pnls[state % n]
+        drawn = 0
+        while drawn < n:
+            start = rng.randrange(n)
+            take = min(block_length, n - drawn)
+            for offset in range(take):
+                total_pnl += trade_pnls[(start + offset) % n]
+            drawn += take
         ev_samples.append(total_pnl / n)
         pnl_samples.append(total_pnl)
+    positive_ev_fraction = sum(1 for ev in ev_samples if ev > 0.0) / len(ev_samples)
     return BootstrapUncertainty(
         status="OK",
-        resamples=BOOTSTRAP_RESAMPLES,
+        resamples=resamples,
         trade_count=n,
         realized_ev_p05=_percentile(ev_samples, 0.05),
         realized_ev_p50=_percentile(ev_samples, 0.50),
@@ -1505,6 +1715,10 @@ def _bootstrap_trade_uncertainty(
         replay_pnl_p05=_percentile(pnl_samples, 0.05),
         replay_pnl_p50=_percentile(pnl_samples, 0.50),
         replay_pnl_p95=_percentile(pnl_samples, 0.95),
+        method="circular_block_bootstrap",
+        block_length=block_length,
+        positive_ev_fraction=positive_ev_fraction,
+        seed=effective_seed,
     )
 
 
@@ -1520,10 +1734,12 @@ def _build_artifact_payload(
     min_net_edge: float,
     uncertainty_buffer: float,
     benchmarks: Mapping[str, TwoSidedMetrics],
+    uncertainty: BootstrapUncertainty | None = None,
     gate_table: tuple[dict[str, str], ...],
     failed_gates: tuple[str, ...],
     verdict: str,
     marker: str,
+    checkpoint_tolerance_seconds: float = DEFAULT_CHECKPOINT_TOLERANCE_SECONDS,
 ) -> dict[str, object]:
     body: dict[str, object] = {
         "artifact_schema_version": FIVE_MIN_ARTIFACT_SCHEMA_VERSION,
@@ -1532,6 +1748,7 @@ def _build_artifact_payload(
         "horizon": Horizon.FIVE_MINUTES.value,
         "feature_schema_version": dataset.schema_version,
         "selected_checkpoint": selected_checkpoint,
+        "checkpoint_tolerance_seconds": checkpoint_tolerance_seconds,
         "selected_regularization": selected_regularization,
         "l2_penalty": l2_penalty,
         "dataset": dataset.as_dict(),
@@ -1554,9 +1771,11 @@ def _build_artifact_payload(
         "decision_policy": {
             "min_net_edge": min_net_edge,
             "uncertainty_buffer": uncertainty_buffer,
+            "checkpoint_tolerance_seconds": checkpoint_tolerance_seconds,
             "selection_rule": "argmax_two_sided_net_edge_with_abstain",
         },
         "benchmarks": {k: v.as_dict() for k, v in benchmarks.items()},
+        "uncertainty": uncertainty.as_dict() if uncertainty is not None else None,
         "go_no_go": {
             "verdict": verdict,
             "marker": marker,
