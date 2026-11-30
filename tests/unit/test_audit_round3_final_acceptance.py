@@ -1061,3 +1061,132 @@ def test_followup_legacy_orphan_execution_rejects_conflicting_retry_fail_closed(
             },
             observed_at=T0,
         )
+
+
+def test_extra2_legacy_orphan_missing_cost_and_alias_normalize_open_cost_basis(
+    tmp_path: Path,
+) -> None:
+    """Canonical 5 @ 0.25 (fee 0 -> 1.25 USDC) orphan repair never produces 0-cost OPEN rows."""
+
+    def _seed_orphan(
+        db_name: str, idem: str
+    ) -> tuple[
+        SQLitePaperRepository, PaperGateway, ExecutionPlan, tuple[PaperFillEvidence, ...]
+    ]:
+        repo = SQLitePaperRepository(tmp_path / db_name)
+        repo.initialize()
+        gw = PaperGateway(repo)
+        p = _make_plan(
+            plan_id=f"plan-{idem}",
+            idempotency_key=idem,
+            decision_id=f"dec-{idem}",
+            quantity=Decimal("5"),
+            limit_price=Decimal("0.25"),
+        )
+        ev = (
+            PaperFillEvidence(
+                client_order_id=p.intents[0].client_order_id,
+                filled_quantity=Decimal("5"),
+                average_price=Decimal("0.25"),
+                fee=Decimal("0"),
+                source_ts=T0,
+                recv_ts=T0,
+            ),
+        )
+        gw.execute(p, ev, now=T0, kill_switch_active=False, ledger_reconciled=True)
+        assert repo.get(idem) is not None
+        assert repo.trade_by_id(idem) is None
+        return repo, gw, p, ev
+
+    # Case 1: {"shares": "5"} (missing cost) -> derives canonical 1.25 USDC cost_basis_usdc!
+    repo1, gw1, p1, ev1 = _seed_orphan("missing_cost.sqlite3", "idem-miss-cost")
+    _, trade1 = gw1.execute_with_trade_snapshot(
+        p1,
+        ev1,
+        now=T0,
+        kill_switch_active=False,
+        ledger_reconciled=True,
+        strategy="DIRECTIONAL_EDGE",
+        asset="BTC",
+        horizon="5m",
+        condition_id="cond-miss-cost",
+        side="UP",
+        trade_payload={"shares": "5"},
+        observed_at=T0,
+    )
+    assert trade1.status == "OPEN"
+    assert trade1.payload["cost_basis_usdc"] == "1.25"
+    assert trade1.payload["stake"] == "1.25"
+    summary1 = repo1.summary(now=T0)
+    assert summary1["open_cost_basis"] == "1.25"
+    assert summary1["spendable_capital"] == "38.75"
+
+    # Case 2: {"shares": "5", "cost_basis": "1.25"} -> normalizes cost_basis -> cost_basis_usdc!
+    repo2, gw2, p2, ev2 = _seed_orphan("alias_cost.sqlite3", "idem-alias-cost")
+    _, trade2 = gw2.execute_with_trade_snapshot(
+        p2,
+        ev2,
+        now=T0,
+        kill_switch_active=False,
+        ledger_reconciled=True,
+        strategy="DIRECTIONAL_EDGE",
+        asset="BTC",
+        horizon="5m",
+        condition_id="cond-alias-cost",
+        side="UP",
+        trade_payload={"shares": "5", "cost_basis": "1.25"},
+        observed_at=T0,
+    )
+    assert trade2.status == "OPEN"
+    assert trade2.payload["cost_basis_usdc"] == "1.25"
+    summary2 = repo2.summary(now=T0)
+    assert summary2["open_cost_basis"] == "1.25"
+    assert summary2["spendable_capital"] == "38.75"
+
+    # Case 3: Explicit None on cost/share keys -> FAIL CLOSED, 0 rows written to snapshots!
+    repo3, gw3, p3, ev3 = _seed_orphan("none_cost.sqlite3", "idem-none-cost")
+    for bad_none_payload in (
+        {"shares": "5", "cost_basis_usdc": None},
+        {"shares": "5", "stake": None},
+        {"shares": "5", "cost_basis": None},
+        {"shares": None, "cost_basis_usdc": "1.25"},
+    ):
+        with pytest.raises(ValueError, match="None is not allowed"):
+            gw3.execute_with_trade_snapshot(
+                p3,
+                ev3,
+                now=T0,
+                kill_switch_active=False,
+                ledger_reconciled=True,
+                strategy="DIRECTIONAL_EDGE",
+                asset="BTC",
+                horizon="5m",
+                condition_id="cond-none-cost",
+                side="UP",
+                trade_payload=bad_none_payload,
+                observed_at=T0,
+            )
+        assert repo3.trade_by_id("idem-none-cost") is None
+    assert repo3.summary(now=T0)["open_cost_basis"] == "0"
+
+    # Case 4: Direct repo OPEN save with no canonical fills and no cost -> FAIL CLOSED!
+    repo4 = SQLitePaperRepository(tmp_path / "no_fills_open.sqlite3")
+    repo4.initialize()
+    with pytest.raises(ValueError, match="OPEN trade snapshot"):
+        repo4.save_execution_and_trade_snapshot_once(
+            idempotency_key="idem-no-fills",
+            plan_id="plan-no-fills",
+            execution_payload={"plan": {"decision_id": "dec-nf"}, "result": {"fills": []}},
+            recorded_at=T0,
+            trade_id="idem-no-fills",
+            decision_id="dec-nf",
+            strategy="DIRECTIONAL_EDGE",
+            asset="BTC",
+            horizon="5m",
+            condition_id="cond-nf",
+            side="UP",
+            status="OPEN",
+            trade_payload={"shares": "0"},
+            observed_at=T0,
+        )
+    assert repo4.trade_by_id("idem-no-fills") is None

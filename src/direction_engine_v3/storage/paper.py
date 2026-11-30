@@ -517,7 +517,6 @@ class SQLitePaperRepository:
             trade_dict.setdefault("filled_at", filled_at.isoformat())
 
         encoded_exec = json.dumps(_jsonable(exec_dict), sort_keys=True, separators=(",", ":"))
-        encoded_trade = json.dumps(_jsonable(trade_dict), sort_keys=True, separators=(",", ":"))
         incoming_plan_sig = _execution_plan_signature(exec_dict.get("plan"))
         with sqlite3.connect(self._path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -548,14 +547,21 @@ class SQLitePaperRepository:
                     raise ValueError(
                         f"conflicting execution plan retry for idempotency_key={idempotency_key!r}"
                     )
-            _verify_trade_payload_against_execution_payload(
+            canonical_economics = _verify_trade_payload_against_execution_payload(
                 authoritative_exec_payload,
                 strategy=strategy,
                 condition_id=condition_id,
                 side=side,
                 trade_payload=trade_dict,
                 idempotency_key=idempotency_key,
+                status=status,
             )
+            if canonical_economics is not None:
+                canonical_shares, canonical_cost = canonical_economics
+                if status.upper() == "OPEN" or canonical_cost > Decimal("0"):
+                    trade_dict.setdefault("cost_basis_usdc", str(canonical_cost))
+                    trade_dict.setdefault("stake", str(canonical_cost))
+                    trade_dict.setdefault("shares", str(canonical_shares))
             existing_trade_row = connection.execute(
                 "SELECT decision_id, strategy, asset, horizon, condition_id, side, payload_json "
                 "FROM paper_trade_snapshots WHERE trade_id=?",
@@ -575,6 +581,9 @@ class SQLitePaperRepository:
                         trade_dict,
                         trade_id=trade_id,
                     )
+            encoded_trade = json.dumps(
+                _jsonable(trade_dict), sort_keys=True, separators=(",", ":")
+            )
             connection.execute(
                 "INSERT OR IGNORE INTO paper_executions VALUES (?,?,?,?)",
                 (idempotency_key, plan_id, encoded_exec, recorded_at.isoformat()),
@@ -2194,7 +2203,12 @@ def _maximum_drawdown(trades: tuple[PaperTradeSnapshot, ...]) -> Decimal:
 
 
 def _capital_basis(trade: PaperTradeSnapshot) -> Decimal:
-    return Decimal(str(trade.payload.get("cost_basis_usdc", trade.payload.get("stake", "0"))))
+    raw = trade.payload.get("cost_basis_usdc")
+    if raw is None:
+        raw = trade.payload.get("stake")
+    if raw is None:
+        raw = trade.payload.get("cost_basis")
+    return Decimal(str(raw if raw is not None else "0"))
 
 
 def _row_cost_sum(rows: tuple[Mapping[str, object], ...]) -> Decimal:
@@ -2388,12 +2402,37 @@ def _verify_trade_payload_against_execution_payload(
     side: str,
     trade_payload: Mapping[str, object],
     idempotency_key: str,
-) -> None:
-    """Fail closed when trade_payload economics/identity conflict with authoritative execution."""
+    status: str | None = None,
+) -> tuple[Decimal, Decimal] | None:
+    """Fail closed when trade_payload economics/identity conflict with authoritative execution.
+
+    Returns ``(expected_shares, canonical_cost_basis_usdc)`` when canonical fills are present.
+    """
+
+    for non_null_key in (
+        "shares",
+        "filled_shares",
+        "up_shares",
+        "down_shares",
+        "stake",
+        "cost_basis_usdc",
+        "cost_basis",
+        "fee",
+    ):
+        if non_null_key in trade_payload and trade_payload[non_null_key] is None:
+            raise ValueError(
+                f"invalid trade payload {non_null_key}: None is not allowed "
+                f"for idempotency_key={idempotency_key!r}"
+            )
 
     normalized_exec = _jsonable(dict(execution_payload))
     if not isinstance(normalized_exec, dict):
-        return
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution payload "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
     plan_obj = normalized_exec.get("plan")
     if isinstance(plan_obj, dict):
         intents_raw = plan_obj.get("intents")
@@ -2439,10 +2478,20 @@ def _verify_trade_payload_against_execution_payload(
 
     result_obj = normalized_exec.get("result")
     if not isinstance(result_obj, dict):
-        return
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution result "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
     fills_raw = result_obj.get("fills")
     if not isinstance(fills_raw, list):
-        return
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution fills "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
 
     parsed_fills: list[tuple[Decimal, Decimal, Decimal]] = []
     for item in fills_raw:
@@ -2511,8 +2560,28 @@ def _verify_trade_payload_against_execution_payload(
                 )
             cost_values.append((cost_key, parsed_cost))
 
+    if not parsed_fills:
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot has no canonical fills "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        if cost_values:
+            first_cost_key, agreed_cost = cost_values[0]
+            if abs(agreed_cost) > cost_tol:
+                raise ValueError(
+                    f"conflicting trade payload {first_cost_key}={agreed_cost} for unfilled "
+                    f"execution idempotency_key={idempotency_key!r}"
+                )
+        return (zero, zero)
+
     if not cost_values:
-        return
+        if direct_fill_cost <= zero and status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot derived non-positive canonical cost={direct_fill_cost} "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return (expected_shares, direct_fill_cost)
 
     first_cost_key, agreed_cost = cost_values[0]
     for other_key, other_val in cost_values[1:]:
@@ -2521,14 +2590,6 @@ def _verify_trade_payload_against_execution_payload(
                 f"conflicting trade payload {first_cost_key}={agreed_cost} != "
                 f"{other_key}={other_val} for idempotency_key={idempotency_key!r}"
             )
-
-    if not parsed_fills:
-        if abs(agreed_cost) > cost_tol:
-            raise ValueError(
-                f"conflicting trade payload {first_cost_key}={agreed_cost} for unfilled "
-                f"execution idempotency_key={idempotency_key!r}"
-            )
-        return
 
     if "executable_cost" in trade_payload and trade_payload["executable_cost"] is not None:
         exec_cost = _parse_strict_decimal("executable_cost", trade_payload["executable_cost"])
@@ -2568,6 +2629,13 @@ def _verify_trade_payload_against_execution_payload(
                 f"conflicting trade payload {first_cost_key}={agreed_cost} != "
                 f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
             )
+
+    if agreed_cost <= zero and status is not None and status.upper() == "OPEN":
+        raise ValueError(
+            f"OPEN trade snapshot requires positive cost basis "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+    return (expected_shares, agreed_cost)
 
 
 def _verify_matching_trade_payload_economics(

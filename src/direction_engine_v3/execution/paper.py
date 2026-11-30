@@ -126,6 +126,7 @@ class PaperGateway:
         )
         if existing is not None:
             _verify_matching_retry_evidence(existing, plan, evidence)
+        status = "OPEN" if result.fills else "ACKNOWLEDGED"
         _verify_trade_payload_consistent_with_execution(
             plan=plan,
             result=result,
@@ -133,6 +134,7 @@ class PaperGateway:
             condition_id=condition_id,
             side=side,
             trade_payload=trade_payload,
+            status=status,
         )
         if existing is not None:
             existing_trade = self._repository.trade_by_id(plan.idempotency_key)
@@ -148,7 +150,6 @@ class PaperGateway:
                     trade_payload=trade_payload,
                 )
                 return existing, existing_trade
-        status = "OPEN" if result.fills else "ACKNOWLEDGED"
         final_payload = dict(trade_payload)
         final_payload["fill_status"] = "FILLED" if result.fills else "ACKNOWLEDGED"
         stored_exec, stored_trade = self._repository.save_execution_and_trade_snapshot_once(
@@ -478,6 +479,7 @@ def _verify_trade_payload_consistent_with_execution(
     condition_id: str,
     side: str,
     trade_payload: Mapping[str, object],
+    status: str | None = None,
 ) -> None:
     _verify_trade_payload_against_execution_payload(
         {"plan": asdict(plan), "result": asdict(result)},
@@ -486,6 +488,7 @@ def _verify_trade_payload_consistent_with_execution(
         side=side,
         trade_payload=trade_payload,
         idempotency_key=plan.idempotency_key,
+        status=status,
     )
 
 
