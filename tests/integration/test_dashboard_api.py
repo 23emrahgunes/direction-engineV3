@@ -9,6 +9,7 @@ from direction_engine_v3.app import server as dashboard_server
 from direction_engine_v3.domain import Asset, Horizon
 from direction_engine_v3.shadow.storage import SQLiteShadowRepository
 from direction_engine_v3.storage import SQLiteDirectionalCorpusRepository, SQLitePaperRepository
+from direction_engine_v3.storage.directional_corpus import REQUIRED_SIGNAL_FEATURES
 
 
 def test_dashboard_snapshot_preserves_scope_and_live_defaults() -> None:
@@ -464,10 +465,13 @@ def test_directional_corpus_endpoints_are_bounded_read_only_and_training_safe(
                     "generated_at": observed_at.isoformat(),
                     "features": [
                         {
-                            "name": "short_return",
+                            "name": name,
                             "value": str(index + 1),
                             "source_ts": observed_at.isoformat(),
-                        },
+                        }
+                        for name in sorted(REQUIRED_SIGNAL_FEATURES)
+                    ]
+                    + [
                         {
                             "name": "spot_perp_basis",
                             "value": "0",
@@ -737,7 +741,10 @@ def test_p2_2c_readiness_variance_policy_excludes_placeholders_and_names_failure
         observed_at=observed_at,
         condition_count=100,
         features_for_index=lambda index: {
-            "short_return": "0.000000001" if index % 2 else "0.000000002",
+            **{
+                name: "0.000000001" if index % 2 else "0.000000002"
+                for name in REQUIRED_SIGNAL_FEATURES
+            },
             "spot_perp_basis": "0",
         },
     )
@@ -767,7 +774,11 @@ def test_p2_2c_readiness_variance_policy_excludes_placeholders_and_names_failure
         failing,
         observed_at=observed_at,
         condition_count=100,
-        features_for_index=lambda _index: {
+        features_for_index=lambda index: {
+            **{
+                name: "0.000000001" if index % 2 else "0.000000002"
+                for name in REQUIRED_SIGNAL_FEATURES
+            },
             "short_return": "1",
             "spot_perp_basis": "0",
         },
@@ -798,7 +809,11 @@ def test_p2_2c_readiness_reason_precedence_uses_sample_before_variance(
         condition_count=7,
         asset=Asset.XRP,
         horizon=Horizon.ONE_HOUR,
-        features_for_index=lambda _index: {
+        features_for_index=lambda index: {
+            **{
+                name: "0.000000001" if index % 2 else "0.000000002"
+                for name in REQUIRED_SIGNAL_FEATURES
+            },
             "short_return": "1",
             "spot_perp_basis": "0",
         },

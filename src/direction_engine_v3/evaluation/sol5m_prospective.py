@@ -171,7 +171,7 @@ def _prospective_rows(db_path: Path) -> list[dict[str, object]]:
                 """
                 SELECT condition_id,predicted_side,calibrated_probability,
                        selected_side_executable_cost,up_executable_cost,
-                       down_executable_cost,outcome_json
+                       down_executable_cost,payload_json,outcome_json
                 FROM sol5m_prospective_evidence
                 WHERE evidence_schema_version=?
                 ORDER BY observed_at ASC, condition_id ASC
@@ -183,19 +183,52 @@ def _prospective_rows(db_path: Path) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     for row in rows:
         outcome = _json_object(row["outcome_json"])
+        payload = _json_object(row["payload_json"])
         outcome_up = outcome.get("outcome_up")
+        up_cost = row["up_executable_cost"]
+        down_cost = row["down_executable_cost"]
+        selected_cost = row["selected_side_executable_cost"]
+        diagnostics = payload.get("pricing_diagnostics")
+        up_diag = diagnostics.get("up") if isinstance(diagnostics, dict) else None
+        down_diag = diagnostics.get("down") if isinstance(diagnostics, dict) else None
+        up_ff = _optional_fill_fraction(
+            up_diag.get("fill_fraction") if isinstance(up_diag, dict) else None
+        )
+        down_ff = _optional_fill_fraction(
+            down_diag.get("fill_fraction") if isinstance(down_diag, dict) else None
+        )
+        up_full = up_ff is not None and 1.0 - 1e-9 <= up_ff <= 1.0 + 1e-9
+        down_full = down_ff is not None and 1.0 - 1e-9 <= down_ff <= 1.0 + 1e-9
+        if not up_full:
+            up_cost = None
+            if row["predicted_side"] == "UP":
+                selected_cost = None
+        if not down_full:
+            down_cost = None
+            if row["predicted_side"] == "DOWN":
+                selected_cost = None
         result.append(
             {
                 "condition_id": row["condition_id"],
                 "predicted_side": row["predicted_side"],
                 "calibrated_probability": row["calibrated_probability"],
-                "selected_side_executable_cost": row["selected_side_executable_cost"],
-                "up_executable_cost": row["up_executable_cost"],
-                "down_executable_cost": row["down_executable_cost"],
+                "selected_side_executable_cost": selected_cost,
+                "up_executable_cost": up_cost,
+                "down_executable_cost": down_cost,
                 "outcome_up": outcome_up if isinstance(outcome_up, bool) else None,
             }
         )
     return result
+
+
+def _optional_fill_fraction(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 def _optional_prob(value: object) -> float | None:

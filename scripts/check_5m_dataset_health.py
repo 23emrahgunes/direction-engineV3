@@ -11,6 +11,7 @@ import json
 import math
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -80,6 +81,8 @@ def _summarize_asset(rows: list[sqlite3.Row]) -> dict[str, object]:
     implied_mid_present = 0
     feature_values: dict[str, list[float]] = {}
     future_violations = 0
+    non_finite_values = 0
+    invalid_timestamps = 0
     for row in rows:
         target_key = str(row["checkpoint_target_tte_seconds"])
         target_counts[target_key] = target_counts.get(target_key, 0) + 1
@@ -101,21 +104,27 @@ def _summarize_asset(rows: list[sqlite3.Row]) -> dict[str, object]:
                 implied_mid_present += 1
         fvec = payload.get("feature_vector")
         if isinstance(fvec, dict) and isinstance(fvec.get("features"), list):
-            gen_ts = str(fvec.get("generated_at") or "")
+            gen_dt = _parse_utc(fvec.get("generated_at"))
             for item in fvec["features"]:
                 if not isinstance(item, dict):
+                    non_finite_values += 1
                     continue
                 name = str(item.get("name") or "")
                 raw_val = item.get("value")
-                src_ts = str(item.get("source_ts") or "")
-                if gen_ts and src_ts and src_ts > gen_ts:
+                src_dt = _parse_utc(item.get("source_ts"))
+                if src_dt is None:
+                    invalid_timestamps += 1
+                elif gen_dt is not None and src_dt > gen_dt:
                     future_violations += 1
                 try:
                     numeric = float(str(raw_val))
                 except (TypeError, ValueError):
+                    non_finite_values += 1
                     continue
                 if math.isfinite(numeric):
                     feature_values.setdefault(name, []).append(numeric)
+                else:
+                    non_finite_values += 1
     up_count = sum(1 for val in labeled_conditions.values() if val)
     down_count = len(labeled_conditions) - up_count
     zero_variance = sorted(
@@ -137,8 +146,20 @@ def _summarize_asset(rows: list[sqlite3.Row]) -> dict[str, object]:
         "schema_counts": schema_counts,
         "observed_feature_count": len(feature_values),
         "zero_variance_features": zero_variance,
+        "non_finite_feature_values": non_finite_values,
+        "invalid_feature_timestamps": invalid_timestamps,
         "future_timestamp_violations": future_violations,
     }
+
+
+def _parse_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _safe_json(raw: object) -> dict[str, object]:

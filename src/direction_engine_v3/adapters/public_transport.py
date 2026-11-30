@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
 from decimal import Decimal
 from random import Random
@@ -107,12 +107,16 @@ class PublicTransport:
         subscription: Mapping[str, object] | None = None,
         text_heartbeat_seconds: float | None = None,
         retry_policy: RetryPolicy | None = None,
+        on_reconnect: Callable[[int, Exception], None] | None = None,
+        on_session_start: Callable[[int], None] | None = None,
     ) -> AsyncIterator[object]:
         """Reconnect and resubscribe with bounded exponential backoff."""
 
         retry_policy = retry_policy or RetryPolicy()
         rng = Random()
         for attempt in range(1, retry_policy.max_attempts + 1):
+            if on_session_start is not None:
+                on_session_start(attempt)
             try:
                 async for item in self.websocket_json(
                     url,
@@ -122,6 +126,8 @@ class PublicTransport:
                     yield item
                 return
             except (TimeoutError, aiohttp.ClientError) as exc:
+                if on_reconnect is not None:
+                    on_reconnect(attempt, exc)
                 if attempt == retry_policy.max_attempts:
                     raise TransportExhaustedError(
                         f"public WebSocket exhausted {attempt} attempts"

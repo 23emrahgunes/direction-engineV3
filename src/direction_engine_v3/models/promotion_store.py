@@ -184,6 +184,8 @@ def load_promoted_models(
                 reason=record.reason,
                 model_version=record.model_id,
                 promotion_id=record.promotion_id,
+                artifact_checksum=record.artifact_checksum,
+                promoted_at=record.promoted_at,
             )
             continue
         if record.execution_permission not in {
@@ -197,6 +199,8 @@ def load_promoted_models(
                 reason=record.reason,
                 model_version=record.model_id,
                 promotion_id=record.promotion_id,
+                artifact_checksum=record.artifact_checksum,
+                promoted_at=record.promoted_at,
             )
             continue
 
@@ -210,6 +214,8 @@ def load_promoted_models(
                 reason="PROMOTED_ARTIFACT_UNAVAILABLE",
                 model_version=record.model_id,
                 promotion_id=record.promotion_id,
+                artifact_checksum=record.artifact_checksum,
+                promoted_at=record.promoted_at,
             )
             continue
         if (
@@ -224,6 +230,8 @@ def load_promoted_models(
                 reason="PROMOTION_CHECKSUM_MISMATCH",
                 model_version=v2.model_id,
                 promotion_id=record.promotion_id,
+                artifact_checksum=record.artifact_checksum,
+                promoted_at=record.promoted_at,
             )
             # Also block under the loaded v2.model_id if model_id changed on disk
             decisions[(bucket, v2.model_id)] = decisions[key]
@@ -236,6 +244,8 @@ def load_promoted_models(
             reason="PROMOTED_MODEL_AUTHORIZED",
             model_version=record.model_id,
             promotion_id=record.promotion_id,
+            artifact_checksum=record.artifact_checksum,
+            promoted_at=record.promoted_at,
         )
     return decisions
 

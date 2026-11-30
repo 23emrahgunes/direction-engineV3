@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -237,6 +237,7 @@ class SQLitePaperRepository:
                 """
             )
             _migrate_paper_trade_settlements(connection)
+            _migrate_paper_trade_snapshots(connection)
 
     def save_run_metadata_once(
         self,
@@ -395,6 +396,9 @@ class SQLitePaperRepository:
         status: str,
         payload: Mapping[str, object],
         observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
     ) -> PaperTradeSnapshot:
         require_text("trade_id", trade_id)
         require_text("decision_id", decision_id)
@@ -405,16 +409,33 @@ class SQLitePaperRepository:
         require_text("side", side)
         require_text("status", status)
         require_utc("observed_at", observed_at)
+        for ts_name, ts_val in (
+            ("decision_at", decision_at),
+            ("submitted_at", submitted_at),
+            ("filled_at", filled_at),
+        ):
+            if ts_val is not None:
+                require_utc(ts_name, ts_val)
         label = "PAPER / SHADOW — NO REAL ORDER"
         encoded_payload = dict(payload)
         if (paper_run_id := self.paper_run_id()) is not None:
             encoded_payload.setdefault("paper_run_id", paper_run_id)
+        if decision_at is not None:
+            encoded_payload.setdefault("decision_at", decision_at.isoformat())
+        if submitted_at is not None:
+            encoded_payload.setdefault("submitted_at", submitted_at.isoformat())
+        if filled_at is not None:
+            encoded_payload.setdefault("filled_at", filled_at.isoformat())
         encoded = json.dumps(_jsonable(encoded_payload), sort_keys=True, separators=(",", ":"))
         with sqlite3.connect(self._path) as connection:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO paper_trade_snapshots
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                INSERT OR IGNORE INTO paper_trade_snapshots (
+                    trade_id,decision_id,strategy,asset,horizon,condition_id,
+                    side,status,label,payload_json,observed_at,
+                    decision_at,submitted_at,filled_at
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     trade_id,
@@ -428,12 +449,186 @@ class SQLitePaperRepository:
                     label,
                     encoded,
                     observed_at.isoformat(),
+                    decision_at.isoformat() if decision_at is not None else None,
+                    submitted_at.isoformat() if submitted_at is not None else None,
+                    filled_at.isoformat() if filled_at is not None else None,
                 ),
             )
         stored = self.trade_by_id(trade_id)
         if stored is None:
             raise RuntimeError("paper trade snapshot was not durably recorded")
         return stored
+
+    def save_execution_and_trade_snapshot_once(
+        self,
+        *,
+        idempotency_key: str,
+        plan_id: str,
+        execution_payload: Mapping[str, object],
+        recorded_at: datetime,
+        trade_id: str,
+        decision_id: str,
+        strategy: str,
+        asset: str,
+        horizon: str,
+        condition_id: str,
+        side: str,
+        status: str,
+        trade_payload: Mapping[str, object],
+        observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
+    ) -> tuple[StoredExecution, PaperTradeSnapshot]:
+        """Atomically persist paper_executions, audit_events, and paper_trade_snapshots."""
+
+        require_text("idempotency_key", idempotency_key)
+        require_text("plan_id", plan_id)
+        require_utc("recorded_at", recorded_at)
+        require_text("trade_id", trade_id)
+        require_text("decision_id", decision_id)
+        require_text("strategy", strategy)
+        require_text("asset", asset)
+        require_text("horizon", horizon)
+        require_text("condition_id", condition_id)
+        require_text("side", side)
+        require_text("status", status)
+        require_utc("observed_at", observed_at)
+        for ts_name, ts_val in (
+            ("decision_at", decision_at),
+            ("submitted_at", submitted_at),
+            ("filled_at", filled_at),
+        ):
+            if ts_val is not None:
+                require_utc(ts_name, ts_val)
+
+        label = "PAPER / SHADOW — NO REAL ORDER"
+        paper_run_id = self.paper_run_id()
+        exec_dict = dict(execution_payload)
+        trade_dict = dict(trade_payload)
+        if paper_run_id is not None:
+            exec_dict.setdefault("paper_run_id", paper_run_id)
+            trade_dict.setdefault("paper_run_id", paper_run_id)
+        if decision_at is not None:
+            trade_dict.setdefault("decision_at", decision_at.isoformat())
+        if submitted_at is not None:
+            trade_dict.setdefault("submitted_at", submitted_at.isoformat())
+        if filled_at is not None:
+            trade_dict.setdefault("filled_at", filled_at.isoformat())
+
+        encoded_exec = json.dumps(_jsonable(exec_dict), sort_keys=True, separators=(",", ":"))
+        incoming_plan_sig = _execution_plan_signature(exec_dict.get("plan"))
+        with sqlite3.connect(self._path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_exec_row = connection.execute(
+                "SELECT plan_id, payload_json FROM paper_executions WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            authoritative_exec_payload: Mapping[str, object] = exec_dict
+            if existing_exec_row is not None:
+                existing_plan_id = str(existing_exec_row[0])
+                if existing_plan_id != plan_id:
+                    raise ValueError(
+                        f"conflicting retry for idempotency_key={idempotency_key!r}: "
+                        f"stored plan_id={existing_plan_id!r} != incoming plan_id={plan_id!r}"
+                    )
+                existing_payload = json.loads(str(existing_exec_row[1]))
+                if isinstance(existing_payload, dict):
+                    authoritative_exec_payload = existing_payload
+                stored_plan_obj = (
+                    existing_payload.get("plan") if isinstance(existing_payload, dict) else None
+                )
+                stored_plan_sig = _execution_plan_signature(stored_plan_obj)
+                if (
+                    stored_plan_sig is not None
+                    and incoming_plan_sig is not None
+                    and stored_plan_sig != incoming_plan_sig
+                ):
+                    raise ValueError(
+                        f"conflicting execution plan retry for idempotency_key={idempotency_key!r}"
+                    )
+            canonical_economics = _verify_trade_payload_against_execution_payload(
+                authoritative_exec_payload,
+                strategy=strategy,
+                condition_id=condition_id,
+                side=side,
+                trade_payload=trade_dict,
+                idempotency_key=idempotency_key,
+                status=status,
+            )
+            if canonical_economics is not None:
+                canonical_shares, canonical_cost = canonical_economics
+                if status.upper() == "OPEN" or canonical_cost > Decimal("0"):
+                    trade_dict.setdefault("cost_basis_usdc", str(canonical_cost))
+                    trade_dict.setdefault("stake", str(canonical_cost))
+                    trade_dict.setdefault("shares", str(canonical_shares))
+            existing_trade_row = connection.execute(
+                "SELECT decision_id, strategy, asset, horizon, condition_id, side, payload_json "
+                "FROM paper_trade_snapshots WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone()
+            if existing_trade_row is not None:
+                expected_trade_sig = (decision_id, strategy, asset, horizon, condition_id, side)
+                actual_trade_sig = tuple(str(col) for col in existing_trade_row[:6])
+                if actual_trade_sig != expected_trade_sig:
+                    raise ValueError(
+                        f"conflicting trade snapshot retry for trade_id={trade_id!r}"
+                    )
+                stored_trade_payload = json.loads(str(existing_trade_row[6]))
+                if isinstance(stored_trade_payload, dict):
+                    _verify_matching_trade_payload_economics(
+                        stored_trade_payload,
+                        trade_dict,
+                        trade_id=trade_id,
+                    )
+            encoded_trade = json.dumps(
+                _jsonable(trade_dict), sort_keys=True, separators=(",", ":")
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO paper_executions VALUES (?,?,?,?)",
+                (idempotency_key, plan_id, encoded_exec, recorded_at.isoformat()),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO audit_events VALUES (?,?,?,?,?)",
+                (
+                    f"paper:{idempotency_key}",
+                    plan_id,
+                    "PAPER_EXECUTION",
+                    encoded_exec,
+                    recorded_at.isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO paper_trade_snapshots (
+                    trade_id,decision_id,strategy,asset,horizon,condition_id,
+                    side,status,label,payload_json,observed_at,
+                    decision_at,submitted_at,filled_at
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    trade_id,
+                    decision_id,
+                    strategy,
+                    asset,
+                    horizon,
+                    condition_id,
+                    side,
+                    status,
+                    label,
+                    encoded_trade,
+                    observed_at.isoformat(),
+                    decision_at.isoformat() if decision_at is not None else None,
+                    submitted_at.isoformat() if submitted_at is not None else None,
+                    filled_at.isoformat() if filled_at is not None else None,
+                ),
+            )
+        stored_exec = self.get(idempotency_key)
+        stored_trade = self.trade_by_id(trade_id)
+        if stored_exec is None or stored_trade is None:
+            raise RuntimeError("execution and trade snapshot were not atomically recorded")
+        return stored_exec, stored_trade
 
     def save_abstain(
         self,
@@ -808,6 +1003,24 @@ class SQLitePaperRepository:
             if condition_id not in latest:
                 latest[condition_id] = _corpus_label_task_from_row(row)
         return latest
+
+    def corpus_label_attempt_totals_by_condition(self) -> dict[str, int]:
+        """Return total label attempts per condition across all evidence_hash rows (F15)."""
+
+        if not self._path.exists():
+            return {}
+        with sqlite3.connect(self._path) as connection:
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT condition_id, COALESCE(SUM(attempt_count), 0)
+                    FROM paper_corpus_label_tasks
+                    GROUP BY condition_id
+                    """
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {str(row[0]): int(row[1] or 0) for row in rows}
 
     def save_identity_overlay_once(
         self,
@@ -1316,6 +1529,45 @@ class SQLitePaperRepository:
             ),
             Decimal("0"),
         )
+        # F07: Compute daily PnL strictly by explicit UTC settlement day boundary [00:00Z, +24h),
+        # cleanly separated from cumulative all-time PnL and cumulative drawdown.
+        utc_day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+        utc_day_end = utc_day_start + timedelta(days=1)
+        settlement_times = _settlement_timestamps_by_trade_id(self._path)
+
+        def _is_settled_today(item: PaperTradeSnapshot) -> bool:
+            settled_ts = (
+                settlement_times.get(item.trade_id)
+                or _payload_datetime(item.payload.get("settled_at"))
+                or _payload_datetime(item.payload.get("official_resolved_at"))
+                or item.observed_at
+            )
+            return utc_day_start <= settled_ts < utc_day_end
+
+        realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
+        directional_realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in directional_settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
+        structural_realized_pnl_today = sum(
+            (
+                Decimal(str(item.payload.get("realized_paper_pnl", "0")))
+                for item in structural_settled
+                if _is_settled_today(item)
+            ),
+            Decimal("0"),
+        )
         directional_open_cost_basis = sum(
             (_capital_basis(item) for item in directional_open_trades),
             Decimal("0"),
@@ -1428,6 +1680,10 @@ class SQLitePaperRepository:
             "raw_available_capital": str(raw_available_capital),
             "spendable_capital": str(spendable_capital),
             "realized_pnl": str(realized_pnl),
+            "daily_pnl_utc_day": utc_day_start.date().isoformat(),
+            "realized_pnl_today": str(realized_pnl_today),
+            "directional_realized_pnl_today": str(directional_realized_pnl_today),
+            "structural_realized_pnl_today": str(structural_realized_pnl_today),
             "open_cost_basis": str(open_cost_basis),
             "directional_realized_pnl": str(directional_realized_pnl),
             "directional_open_cost_basis": str(directional_open_cost_basis),
@@ -1834,6 +2090,36 @@ def _run_metadata_from_row(row: tuple[object, ...]) -> PaperRunMetadata:
     )
 
 
+def _settlement_timestamps_by_trade_id(path: Path) -> dict[str, datetime]:
+    if not path.exists():
+        return {}
+    try:
+        with sqlite3.connect(path) as connection:
+            rows = connection.execute(
+                "SELECT trade_id, settled_at FROM paper_trade_settlements"
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[str, datetime] = {}
+    for trade_id, raw_ts in rows:
+        parsed = _payload_datetime(raw_ts)
+        if parsed is not None:
+            out[str(trade_id)] = parsed
+    return out
+
+
+def _migrate_paper_trade_snapshots(connection: sqlite3.Connection) -> None:
+    """Idempotent additive migration for separate decision/submit/fill timestamps (F05)."""
+
+    columns = connection.execute("PRAGMA table_info(paper_trade_snapshots)").fetchall()
+    existing = {str(row[1]) for row in columns}
+    if not existing:
+        return
+    for col_name in ("decision_at", "submitted_at", "filled_at"):
+        if col_name not in existing:
+            connection.execute(f"ALTER TABLE paper_trade_snapshots ADD COLUMN {col_name} TEXT")
+
+
 def _migrate_paper_trade_settlements(connection: sqlite3.Connection) -> None:
     columns = connection.execute("PRAGMA table_info(paper_trade_settlements)").fetchall()
     by_name = {str(row[1]): row for row in columns}
@@ -1917,7 +2203,12 @@ def _maximum_drawdown(trades: tuple[PaperTradeSnapshot, ...]) -> Decimal:
 
 
 def _capital_basis(trade: PaperTradeSnapshot) -> Decimal:
-    return Decimal(str(trade.payload.get("cost_basis_usdc", trade.payload.get("stake", "0"))))
+    raw = trade.payload.get("cost_basis_usdc")
+    if raw is None:
+        raw = trade.payload.get("stake")
+    if raw is None:
+        raw = trade.payload.get("cost_basis")
+    return Decimal(str(raw if raw is not None else "0"))
 
 
 def _row_cost_sum(rows: tuple[Mapping[str, object], ...]) -> Decimal:
@@ -2044,3 +2335,329 @@ def _jsonable(value: object) -> object:
     if isinstance(value, (tuple, list)):
         return [_jsonable(item) for item in value]
     return value
+
+
+def _execution_plan_signature(
+    plan_obj: object,
+) -> (
+    tuple[
+        str,
+        str,
+        str,
+        tuple[tuple[str, str, str, str, str, str, Decimal, Decimal], ...],
+    ]
+    | None
+):
+    if not isinstance(plan_obj, Mapping):
+        return None
+    normalized = _jsonable(dict(plan_obj))
+    if not isinstance(normalized, dict):
+        return None
+    decision_id = str(normalized.get("decision_id", ""))
+    risk_decision_id = str(normalized.get("risk_decision_id", ""))
+    mode = str(normalized.get("mode", ""))
+    intents_raw = normalized.get("intents")
+    intents_sig: list[tuple[str, str, str, str, str, str, Decimal, Decimal]] = []
+    if isinstance(intents_raw, list):
+        for item in intents_raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                qty = Decimal(str(item.get("quantity", "0")))
+                px = Decimal(str(item.get("limit_price", "0")))
+            except Exception:
+                return None
+            intents_sig.append(
+                (
+                    str(item.get("client_order_id", "")),
+                    str(item.get("candidate_id", "")),
+                    str(item.get("strategy", "")),
+                    str(item.get("market_id", "")),
+                    str(item.get("token_id", "")),
+                    str(item.get("side", "")),
+                    qty,
+                    px,
+                )
+            )
+    return (decision_id, risk_decision_id, mode, tuple(intents_sig))
+
+
+def _parse_strict_decimal(name: str, raw: object) -> Decimal:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid trade payload {name}: boolean is not a decimal")
+    try:
+        value = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except Exception as exc:
+        raise ValueError(f"invalid trade payload {name}: {raw!r}") from exc
+    if not value.is_finite():
+        raise ValueError(f"invalid trade payload {name}: must be finite")
+    return value
+
+
+def _verify_trade_payload_against_execution_payload(
+    execution_payload: Mapping[str, object],
+    *,
+    strategy: str,
+    condition_id: str,
+    side: str,
+    trade_payload: Mapping[str, object],
+    idempotency_key: str,
+    status: str | None = None,
+) -> tuple[Decimal, Decimal] | None:
+    """Fail closed when trade_payload economics/identity conflict with authoritative execution.
+
+    Returns ``(expected_shares, canonical_cost_basis_usdc)`` when canonical fills are present.
+    """
+
+    for non_null_key in (
+        "shares",
+        "filled_shares",
+        "up_shares",
+        "down_shares",
+        "stake",
+        "cost_basis_usdc",
+        "cost_basis",
+        "fee",
+    ):
+        if non_null_key in trade_payload and trade_payload[non_null_key] is None:
+            raise ValueError(
+                f"invalid trade payload {non_null_key}: None is not allowed "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+
+    normalized_exec = _jsonable(dict(execution_payload))
+    if not isinstance(normalized_exec, dict):
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution payload "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
+    plan_obj = normalized_exec.get("plan")
+    if isinstance(plan_obj, dict):
+        intents_raw = plan_obj.get("intents")
+        if isinstance(intents_raw, list) and intents_raw:
+            intent_strategies = {
+                str(item.get("strategy"))
+                for item in intents_raw
+                if isinstance(item, dict) and item.get("strategy") is not None
+            }
+            if intent_strategies and intent_strategies != {strategy}:
+                raise ValueError(
+                    f"conflicting trade payload strategy={strategy!r} for "
+                    f"idempotency_key={idempotency_key!r}"
+                )
+            intent_markets = {
+                str(item.get("market_id"))
+                for item in intents_raw
+                if isinstance(item, dict) and item.get("market_id") is not None
+            }
+            payload_market = trade_payload.get("market_id")
+            if (
+                payload_market is not None
+                and intent_markets
+                and str(payload_market) not in intent_markets
+            ):
+                raise ValueError(
+                    f"conflicting trade payload market_id={payload_market!r} for "
+                    f"idempotency_key={idempotency_key!r}"
+                )
+
+    payload_cond = trade_payload.get("condition_id")
+    if payload_cond is not None and str(payload_cond) != condition_id:
+        raise ValueError(
+            f"conflicting trade payload condition_id={payload_cond!r} != {condition_id!r} "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+    payload_side = trade_payload.get("side")
+    if payload_side is not None and str(payload_side) != side:
+        raise ValueError(
+            f"conflicting trade payload side={payload_side!r} != {side!r} "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+
+    result_obj = normalized_exec.get("result")
+    if not isinstance(result_obj, dict):
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution result "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
+    fills_raw = result_obj.get("fills")
+    if not isinstance(fills_raw, list):
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot missing canonical execution fills "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return None
+
+    parsed_fills: list[tuple[Decimal, Decimal, Decimal]] = []
+    for item in fills_raw:
+        if not isinstance(item, dict):
+            continue
+        qty = _parse_strict_decimal("fill.quantity", item.get("quantity"))
+        px = _parse_strict_decimal("fill.price", item.get("price"))
+        fee = _parse_strict_decimal("fill.fee", item.get("fee"))
+        parsed_fills.append((qty, px, fee))
+
+    zero = Decimal("0")
+    qty_tol = Decimal("1e-9")
+    cost_tol = Decimal("1e-6")
+
+    if not parsed_fills:
+        expected_shares = zero
+    elif len(parsed_fills) == 1:
+        expected_shares = parsed_fills[0][0]
+    else:
+        first_qty = parsed_fills[0][0]
+        if all(abs(item[0] - first_qty) <= qty_tol for item in parsed_fills):
+            expected_shares = first_qty
+        else:
+            expected_shares = sum((item[0] for item in parsed_fills), zero)
+
+    for share_key in ("shares", "filled_shares"):
+        if share_key in trade_payload and trade_payload[share_key] is not None:
+            reported_shares = _parse_strict_decimal(share_key, trade_payload[share_key])
+            if abs(reported_shares - expected_shares) > qty_tol:
+                raise ValueError(
+                    f"conflicting trade payload {share_key}={reported_shares} != "
+                    f"executed shares={expected_shares} for idempotency_key={idempotency_key!r}"
+                )
+
+    if len(parsed_fills) == 2:
+        for leg_idx, leg_key in ((0, "up_shares"), (1, "down_shares")):
+            if leg_key in trade_payload and trade_payload[leg_key] is not None:
+                leg_shares = _parse_strict_decimal(leg_key, trade_payload[leg_key])
+                if abs(leg_shares - parsed_fills[leg_idx][0]) > qty_tol:
+                    raise ValueError(
+                        f"conflicting trade payload {leg_key}={leg_shares} != "
+                        f"executed leg shares={parsed_fills[leg_idx][0]} "
+                        f"for idempotency_key={idempotency_key!r}"
+                    )
+
+    gross = sum((qty * px for qty, px, _ in parsed_fills), zero)
+    total_fee = sum((fee for _, _, fee in parsed_fills), zero)
+    direct_fill_cost = gross + total_fee
+
+    if "fee" in trade_payload and trade_payload["fee"] is not None:
+        reported_fee = _parse_strict_decimal("fee", trade_payload["fee"])
+        if abs(reported_fee - total_fee) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload fee={reported_fee} != executed fee={total_fee} "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+
+    cost_values: list[tuple[str, Decimal]] = []
+    for cost_key in ("stake", "cost_basis_usdc", "cost_basis"):
+        if cost_key in trade_payload and trade_payload[cost_key] is not None:
+            parsed_cost = _parse_strict_decimal(cost_key, trade_payload[cost_key])
+            if parsed_cost < zero:
+                raise ValueError(
+                    f"conflicting negative trade payload {cost_key}={parsed_cost} "
+                    f"for idempotency_key={idempotency_key!r}"
+                )
+            cost_values.append((cost_key, parsed_cost))
+
+    if not parsed_fills:
+        if status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot has no canonical fills "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        if cost_values:
+            first_cost_key, agreed_cost = cost_values[0]
+            if abs(agreed_cost) > cost_tol:
+                raise ValueError(
+                    f"conflicting trade payload {first_cost_key}={agreed_cost} for unfilled "
+                    f"execution idempotency_key={idempotency_key!r}"
+                )
+        return (zero, zero)
+
+    if not cost_values:
+        if direct_fill_cost <= zero and status is not None and status.upper() == "OPEN":
+            raise ValueError(
+                f"OPEN trade snapshot derived non-positive canonical cost={direct_fill_cost} "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+        return (expected_shares, direct_fill_cost)
+
+    first_cost_key, agreed_cost = cost_values[0]
+    for other_key, other_val in cost_values[1:]:
+        if abs(other_val - agreed_cost) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} != "
+                f"{other_key}={other_val} for idempotency_key={idempotency_key!r}"
+            )
+
+    if "executable_cost" in trade_payload and trade_payload["executable_cost"] is not None:
+        exec_cost = _parse_strict_decimal("executable_cost", trade_payload["executable_cost"])
+        expected_buffered = exec_cost * expected_shares
+        max_allowed = (
+            direct_fill_cost
+            + gross * Decimal("0.002")
+            + total_fee * Decimal("0.10")
+            + cost_tol
+        )
+        if (
+            abs(agreed_cost - expected_buffered) > cost_tol
+            or agreed_cost < direct_fill_cost - cost_tol
+            or agreed_cost > max_allowed
+        ):
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} vs "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+    elif "slippage" in trade_payload and trade_payload["slippage"] is not None:
+        slippage = _parse_strict_decimal("slippage", trade_payload["slippage"])
+        max_slippage = gross * Decimal("0.002") + cost_tol
+        max_allowed = direct_fill_cost + slippage + total_fee * Decimal("0.05") + cost_tol
+        if (
+            slippage < zero
+            or slippage > max_slippage
+            or agreed_cost < direct_fill_cost - cost_tol
+            or agreed_cost > max_allowed
+        ):
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} vs "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+    else:
+        if abs(agreed_cost - direct_fill_cost) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} != "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+
+    if agreed_cost <= zero and status is not None and status.upper() == "OPEN":
+        raise ValueError(
+            f"OPEN trade snapshot requires positive cost basis "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+    return (expected_shares, agreed_cost)
+
+
+def _verify_matching_trade_payload_economics(
+    stored_payload: Mapping[str, object],
+    incoming_payload: Mapping[str, object],
+    *,
+    trade_id: str,
+) -> None:
+    """Fail closed when duplicate retry passes conflicting shares/stake/cost_basis."""
+
+    tol = Decimal("1e-6")
+    for key in ("shares", "filled_shares", "stake", "cost_basis_usdc", "cost_basis", "fee"):
+        if (
+            key in stored_payload
+            and stored_payload[key] is not None
+            and key in incoming_payload
+            and incoming_payload[key] is not None
+        ):
+            stored_val = _parse_strict_decimal(key, stored_payload[key])
+            incoming_val = _parse_strict_decimal(key, incoming_payload[key])
+            if abs(stored_val - incoming_val) > tol:
+                raise ValueError(
+                    f"conflicting retry trade payload {key}={incoming_val} != "
+                    f"stored {key}={stored_val} for trade_id={trade_id!r}"
+                )

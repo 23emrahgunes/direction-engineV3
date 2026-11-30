@@ -65,6 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     archive_path: Path | None = None
 
     if args.manage_systemd:
+        _require_systemd_reset_privileges()
         _stop_project_units()
 
     try:
@@ -176,16 +177,32 @@ def _verify_clean_run(
         raise RuntimeError("PAPER initial equity config mismatch")
 
 
+def _require_systemd_reset_privileges() -> None:
+    if os.name != "posix":
+        return
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() == 0:
+        return
+    raise SystemExit(
+        "refusing --manage-systemd PAPER reset without root privileges "
+        "(required to manage systemd units and repair ubuntu service-user ownership)"
+    )
+
+
 def _ensure_paper_db_owned_by_service_user(paper_path: Path) -> None:
     """Leave reset-created PAPER DB writable by the ubuntu systemd service user.
 
     The reset command is commonly run as root with --manage-systemd. SQLite creates
     the new paper.sqlite3 as the invoking user; without this repair the shadow
     daemon later fails with "attempt to write a readonly database" while recording
-    abstains or fills. Non-POSIX development environments safely no-op.
+    abstains or fills. Non-POSIX and non-root invocations safely no-op because only
+    root (CAP_CHOWN) can transfer ownership to the ubuntu service user.
     """
 
     if os.name != "posix":
+        return
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
         return
     try:
         import grp

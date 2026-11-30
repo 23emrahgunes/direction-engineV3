@@ -121,6 +121,8 @@ def _seed_5m_v2_asset(
                     "down_best_ask": min(0.99, (1.0 - clob_mid) + spread_half),
                     "up_all_in_cost": min(0.99, clob_mid + spread_half + fee_up),
                     "down_all_in_cost": min(0.99, (1.0 - clob_mid) + spread_half + fee_down),
+                    "up_fill_fraction": 1.0,
+                    "down_fill_fraction": 1.0,
                     "implied_p_up_mid": clob_mid,
                     "up_spread": 2.0 * spread_half,
                     "down_spread": 2.0 * spread_half,
@@ -175,6 +177,8 @@ def test_evaluate_two_sided_picks_positive_ev_underdog_and_abstains_low_edge() -
             up_all_in_cost=0.72,
             down_all_in_cost=0.25,
             implied_p_up_mid=0.73,
+            up_fill_fraction=1.0,
+            down_fill_fraction=1.0,
         ),
     )
     # Row 2: p_up=0.52, UP costs 0.51, DOWN costs 0.49 -> both edges < 0.03 after 0.01 buffer
@@ -190,6 +194,8 @@ def test_evaluate_two_sided_picks_positive_ev_underdog_and_abstains_low_edge() -
             up_all_in_cost=0.51,
             down_all_in_cost=0.49,
             implied_p_up_mid=0.51,
+            up_fill_fraction=1.0,
+            down_fill_fraction=1.0,
         ),
     )
 
@@ -505,7 +511,17 @@ def test_sol5m_prospective_handles_none_probability_and_computes_two_sided_ev(
             down_executable_cost=down_cost,
             pricing_status=pricing_status,
             timing_status="ON_TIME",
-            payload={"idx": idx},
+            payload=(
+                {
+                    "idx": idx,
+                    "pricing_diagnostics": {
+                        "up": {"fill_fraction": "1"},
+                        "down": {"fill_fraction": "1"},
+                    },
+                }
+                if pricing_status == "PRICED"
+                else {"idx": idx}
+            ),
         )
         outcome_up = False if idx == 2 else (idx % 2 == 0)
         resolved_at = obs_at + timedelta(seconds=50)

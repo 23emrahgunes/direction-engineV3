@@ -514,7 +514,7 @@ def test_shadow_daemon_executes_promoted_underdog_with_kelly_and_blocks_wide_dow
         "asset": "BTC",
         "horizon": "5m",
         "feature_schema_version": DIRECTIONAL_FEATURE_SCHEMA_V2,
-        "selected_checkpoint": 60,
+        "selected_checkpoint": 120,
         "selected_regularization": "strong",
         "l2_penalty": 0.3,
         "dataset": {
@@ -522,7 +522,7 @@ def test_shadow_daemon_executes_promoted_underdog_with_kelly_and_blocks_wide_dow
             "horizon": "5m",
             "unique_conditions": 180,
             "latest": TRAINED_THROUGH.isoformat(),
-            "checkpoint_counts": {"60": 180},
+            "checkpoint_counts": {"120": 180},
         },
         "model": {
             "family": "L2_LOGISTIC",

@@ -24,6 +24,7 @@ from direction_engine_v3.models.logistic import feature_schema_hash
 
 FIVE_MIN_ARTIFACT_SCHEMA_VERSION: Final = "FIVE_MIN_MODEL_ARTIFACT_V2"
 FIVE_MIN_MODEL_ID_PREFIX: Final = "FIVE_MIN_"
+DEFAULT_CHECKPOINT_TOLERANCE_SECONDS: Final = 12.0
 _SUPPORTED_FAMILIES: Final = frozenset({"L2_LOGISTIC", "RESIDUAL_LOGISTIC_ON_PHI"})
 _PROB_EPS: Final = 1e-6
 _MIN_PROB: Final = Decimal("0.0001")
@@ -56,6 +57,7 @@ class FiveMinRuntimeArtifact:
     sample_count: int
     go_verdict: str
     source_path: str
+    checkpoint_tolerance_seconds: float = DEFAULT_CHECKPOINT_TOLERANCE_SECONDS
 
     def __post_init__(self) -> None:
         require_text("model_id", self.model_id)
@@ -71,6 +73,11 @@ class FiveMinRuntimeArtifact:
             raise ValueError(f"unsupported model family: {self.model_family}")
         if self.selected_checkpoint <= 0:
             raise ValueError("selected_checkpoint must be positive")
+        if (
+            not math.isfinite(self.checkpoint_tolerance_seconds)
+            or self.checkpoint_tolerance_seconds <= 0.0
+        ):
+            raise ValueError("checkpoint_tolerance_seconds must be positive and finite")
         require_utc("trained_through", self.trained_through)
         if isinstance(self.sample_count, bool) or self.sample_count < 1:
             raise ValueError("sample_count must be a positive integer")
@@ -104,6 +111,16 @@ class FiveMinRuntimeArtifact:
             or not math.isfinite(self.platt_intercept)
         ):
             raise ValueError("platt parameters must be finite")
+
+    def is_within_checkpoint_window(self, *, time_remaining_seconds: float) -> bool:
+        """Return True iff remaining time falls within the artifact's validated checkpoint."""
+
+        if not math.isfinite(time_remaining_seconds):
+            return False
+        return (
+            abs(time_remaining_seconds - float(self.selected_checkpoint))
+            <= self.checkpoint_tolerance_seconds
+        )
 
     @property
     def bucket(self) -> MarketBucket:
@@ -228,6 +245,14 @@ def load_verified_5m_artifact(path: Path) -> FiveMinRuntimeArtifact:
     policy_obj = _require_dict(raw, "decision_policy")
     min_net_edge = _require_float(policy_obj, "min_net_edge")
     uncertainty_buffer = _require_float(policy_obj, "uncertainty_buffer")
+    tol_raw = policy_obj.get(
+        "checkpoint_tolerance_seconds", raw.get("checkpoint_tolerance_seconds")
+    )
+    checkpoint_tolerance = (
+        DEFAULT_CHECKPOINT_TOLERANCE_SECONDS
+        if tol_raw is None
+        else _parse_finite_float(tol_raw, "checkpoint_tolerance_seconds")
+    )
 
     dataset_obj = _require_dict(raw, "dataset")
     latest_raw = dataset_obj.get("latest")
@@ -261,6 +286,7 @@ def load_verified_5m_artifact(path: Path) -> FiveMinRuntimeArtifact:
         sample_count=sample_count,
         go_verdict=go_verdict,
         source_path=str(path),
+        checkpoint_tolerance_seconds=checkpoint_tolerance,
     )
 
 

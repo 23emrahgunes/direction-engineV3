@@ -54,6 +54,12 @@ class ExternalDirectionalSnapshot:
     book_imbalance_l5: Decimal | None = None
     btc_lead_return_30s: Decimal | None = None
     real_spot_perp_basis: Decimal | None = None
+    reference_history_source_ts: datetime | None = None
+    book_source_ts: datetime | None = None
+    trade_source_ts: datetime | None = None
+    l5_source_ts: datetime | None = None
+    perpetual_source_ts: datetime | None = None
+    btc_lead_source_ts: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.current_reference, (OfficialReference, ProxyReference)):
@@ -86,6 +92,17 @@ class ExternalDirectionalSnapshot:
             opt_val = getattr(self, opt_name)
             if opt_val is not None:
                 require_decimal(opt_name, opt_val)
+        for ts_name in (
+            "reference_history_source_ts",
+            "book_source_ts",
+            "trade_source_ts",
+            "l5_source_ts",
+            "perpetual_source_ts",
+            "btc_lead_source_ts",
+        ):
+            ts_val = getattr(self, ts_name)
+            if ts_val is not None:
+                require_utc(ts_name, ts_val)
         if self.realized_volatility < _ZERO:
             raise ValueError("realized_volatility must be non-negative")
         if (
@@ -122,8 +139,22 @@ def build_directional_features(
     reference = snapshot.current_reference
     if reference.market_id != market.market_id or reference.asset is not market.asset:
         raise ValueError("current reference identity mismatch")
-    if snapshot.source_ts > generated_at or reference.source_ts > generated_at:
+    if (
+        snapshot.source_ts > generated_at
+        or reference.source_ts > generated_at
+        or reference.recv_ts > generated_at
+    ):
         raise ValueError("external feature data cannot come from the future")
+    for comp_ts in (
+        snapshot.reference_history_source_ts,
+        snapshot.book_source_ts,
+        snapshot.trade_source_ts,
+        snapshot.l5_source_ts,
+        snapshot.perpetual_source_ts,
+        snapshot.btc_lead_source_ts,
+    ):
+        if comp_ts is not None and comp_ts > generated_at:
+            raise ValueError("external feature component cannot come from the future")
     if official_reference is not None:
         if not isinstance(official_reference, OfficialReference):
             raise TypeError("official_reference must be an OfficialReference")
@@ -132,7 +163,10 @@ def build_directional_features(
             or official_reference.asset is not market.asset
         ):
             raise ValueError("official reference identity mismatch")
-        if official_reference.source_ts > generated_at:
+        if (
+            official_reference.source_ts > generated_at
+            or official_reference.recv_ts > generated_at
+        ):
             raise ValueError("official reference cannot come from the future")
     if btc_lead_return_30s is not None:
         require_decimal("btc_lead_return_30s", btc_lead_return_30s)
@@ -141,37 +175,38 @@ def build_directional_features(
     if tte_seconds <= 0 or generated_at < market.window_start:
         raise ValueError("feature generation requires an active canonical market")
     horizon = HORIZON_DURATIONS[market.horizon]
+    ref_ts = reference.source_ts
+    hist_ts = snapshot.reference_history_source_ts or snapshot.source_ts
+    book_ts = snapshot.book_source_ts or snapshot.source_ts
+    trade_ts = snapshot.trade_source_ts or snapshot.source_ts
+    l5_ts = snapshot.l5_source_ts or book_ts
+    perp_ts = (
+        max(snapshot.perpetual_source_ts, book_ts)
+        if snapshot.perpetual_source_ts is not None
+        else snapshot.source_ts
+    )
+    btc_ts = snapshot.btc_lead_source_ts or snapshot.source_ts
     ptb_distance = (reference.value - price_to_beat.value) / price_to_beat.value
     values: list[tuple[str, Decimal, str, datetime]] = [
-        ("ptb_normalized_distance", ptb_distance, snapshot.source, snapshot.source_ts),
+        ("ptb_normalized_distance", ptb_distance, snapshot.source, ref_ts),
         ("tte_fraction", Decimal(str(tte / horizon)), snapshot.source, snapshot.source_ts),
-        ("short_return", snapshot.short_return, snapshot.source, snapshot.source_ts),
-        ("medium_return", snapshot.medium_return, snapshot.source, snapshot.source_ts),
-        ("momentum", snapshot.momentum, snapshot.source, snapshot.source_ts),
-        ("realized_volatility", snapshot.realized_volatility, snapshot.source, snapshot.source_ts),
-        (
-            "volatility_acceleration",
-            snapshot.volatility_acceleration,
-            snapshot.source,
-            snapshot.source_ts,
-        ),
+        ("short_return", snapshot.short_return, snapshot.source, hist_ts),
+        ("medium_return", snapshot.medium_return, snapshot.source, hist_ts),
+        ("momentum", snapshot.momentum, snapshot.source, hist_ts),
+        ("realized_volatility", snapshot.realized_volatility, snapshot.source, hist_ts),
+        ("volatility_acceleration", snapshot.volatility_acceleration, snapshot.source, hist_ts),
         ("spot_perp_basis", snapshot.spot_perp_basis, snapshot.source, snapshot.source_ts),
-        (
-            "external_book_imbalance",
-            snapshot.external_book_imbalance,
-            snapshot.source,
-            snapshot.source_ts,
-        ),
-        ("microprice_distance", snapshot.microprice_distance, snapshot.source, snapshot.source_ts),
-        ("trade_imbalance", snapshot.trade_imbalance, snapshot.source, snapshot.source_ts),
-        ("signal_stability", snapshot.signal_stability, snapshot.source, snapshot.source_ts),
-        ("flip_rate", snapshot.flip_rate, snapshot.source, snapshot.source_ts),
-        ("regime_score", snapshot.regime_score, snapshot.source, snapshot.source_ts),
+        ("external_book_imbalance", snapshot.external_book_imbalance, snapshot.source, book_ts),
+        ("microprice_distance", snapshot.microprice_distance, snapshot.source, book_ts),
+        ("trade_imbalance", snapshot.trade_imbalance, snapshot.source, trade_ts),
+        ("signal_stability", snapshot.signal_stability, snapshot.source, hist_ts),
+        ("flip_rate", snapshot.flip_rate, snapshot.source, hist_ts),
+        ("regime_score", snapshot.regime_score, snapshot.source, hist_ts),
     ]
 
     if feature_set_version == DIRECTIONAL_FEATURE_SCHEMA_V2:
         log_moneyness = _log_ratio(reference.value, price_to_beat.value)
-        values.append(("log_moneyness", log_moneyness, snapshot.source, snapshot.source_ts))
+        values.append(("log_moneyness", log_moneyness, snapshot.source, ref_ts))
         twap_lock = _twap_lock_fraction(market.horizon, tte_seconds)
         values.append(("twap_lock_fraction", twap_lock, snapshot.source, snapshot.source_ts))
         if official_reference is not None:
@@ -194,7 +229,7 @@ def build_directional_features(
                     "spot_vs_twap_basis",
                     spot_vs_twap_basis,
                     snapshot.source,
-                    max(snapshot.source_ts, official_reference.source_ts),
+                    max(ref_ts, official_reference.source_ts),
                 )
             )
         vol_scaled = _vol_scaled_distance(
@@ -204,28 +239,27 @@ def build_directional_features(
         )
         if vol_scaled is not None:
             fair_prob = _normal_cdf(vol_scaled)
-            values.append(("vol_scaled_distance", vol_scaled, snapshot.source, snapshot.source_ts))
-            values.append(
-                ("binary_fair_prob_normal", fair_prob, snapshot.source, snapshot.source_ts)
-            )
+            vol_ts = max(ref_ts, hist_ts)
+            values.append(("vol_scaled_distance", vol_scaled, snapshot.source, vol_ts))
+            values.append(("binary_fair_prob_normal", fair_prob, snapshot.source, vol_ts))
         effective_btc_lead = (
             btc_lead_return_30s
             if btc_lead_return_30s is not None
             else snapshot.btc_lead_return_30s
         )
-        optional_v2: tuple[tuple[str, Decimal | None], ...] = (
-            ("return_10s", snapshot.return_10s),
-            ("return_30s", snapshot.return_30s),
-            ("return_60s", snapshot.return_60s),
-            ("realized_vol_per_sqrt_sec", snapshot.realized_vol_per_sqrt_sec),
-            ("trade_imbalance_30s", snapshot.trade_imbalance_30s),
-            ("book_imbalance_l5", snapshot.book_imbalance_l5),
-            ("btc_lead_return_30s", effective_btc_lead),
-            ("real_spot_perp_basis", snapshot.real_spot_perp_basis),
+        optional_v2: tuple[tuple[str, Decimal | None, datetime], ...] = (
+            ("return_10s", snapshot.return_10s, hist_ts),
+            ("return_30s", snapshot.return_30s, hist_ts),
+            ("return_60s", snapshot.return_60s, hist_ts),
+            ("realized_vol_per_sqrt_sec", snapshot.realized_vol_per_sqrt_sec, hist_ts),
+            ("trade_imbalance_30s", snapshot.trade_imbalance_30s, trade_ts),
+            ("book_imbalance_l5", snapshot.book_imbalance_l5, l5_ts),
+            ("btc_lead_return_30s", effective_btc_lead, btc_ts),
+            ("real_spot_perp_basis", snapshot.real_spot_perp_basis, perp_ts),
         )
-        for name, opt_value in optional_v2:
+        for name, opt_value, feat_ts in optional_v2:
             if opt_value is not None:
-                values.append((name, opt_value, snapshot.source, snapshot.source_ts))
+                values.append((name, opt_value, snapshot.source, feat_ts))
 
     features = tuple(
         FeatureValue(name=name, value=value, source=source, source_ts=source_ts)

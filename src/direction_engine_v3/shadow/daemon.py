@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 
 from direction_engine_v3.adapters.binance import parse_depth_top, parse_rest_aggregate_trade
+from direction_engine_v3.adapters.chainlink import PolyBoltCredentials
 from direction_engine_v3.adapters.polymarket import (
     CLOB_BOOK_URL,
     CLOB_FEE_RATE_URL,
@@ -104,6 +105,8 @@ from direction_engine_v3.market_data.official_runtime import (
 from direction_engine_v3.models import (
     PAPER_RESEARCH_BASELINE_MODEL_VERSION,
     CalibrationReadiness,
+    FiveMinRuntimeArtifact,
+    ModelGovernanceDecision,
     ShadowBucketModelStatus,
     ShadowModelState,
     directional_paper_governance_decision,
@@ -278,6 +281,7 @@ class ShadowMarketState:
     down_fee_schedule: FeeSchedule | None = None
     diagnostic_directional_features: FeatureVector | None = None
     feature_integrity_comparison: Mapping[str, object] | None = None
+    live_official_stream_ready: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,6 +615,13 @@ class PublicShadowDataClient:
                 )
             )
         fee = _shared_fee_schedule(up_fee, down_fee)
+        live_official_ready: bool | None = None
+        if self._official_ptb is not None and bucket.horizon is not Horizon.ONE_HOUR:
+            live_stream_ready_fn = getattr(self._official_ptb, "live_stream_ready", None)
+            if callable(live_stream_ready_fn):
+                live_official_ready = bool(
+                    live_stream_ready_fn(bucket.asset, observed_at=evaluation_at)
+                )
         return ShadowMarketState(
             bucket=bucket,
             discovery=discovery,
@@ -634,6 +645,7 @@ class PublicShadowDataClient:
             down_fee_schedule=down_fee,
             diagnostic_directional_features=diagnostic_features,
             feature_integrity_comparison=feature_integrity_comparison,
+            live_official_stream_ready=live_official_ready,
         )
 
     async def discover_market(
@@ -778,16 +790,21 @@ class PublicShadowDataClient:
         self, raw: object, discovery: MarketDiscovery, side: OutcomeSide
     ) -> FeeSchedule:
         token_id = {token.outcome: token.token_id for token in discovery.market.tokens}[side]
+        recv_ts = self._clock.utc_now()
         return parse_fee_rate(
             raw,
             condition_id=discovery.market.condition_id,
             token_id=token_id,
             expected_token_id=token_id,
-            recv_ts=self._clock.utc_now(),
+            recv_ts=recv_ts,
             normalized_ts=self._clock.utc_now(),
             recv_monotonic_ns=self._clock.monotonic_ns(),
             dynamic_crypto_curve=discovery.market.horizon
-            in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES},
+            in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES, Horizon.ONE_HOUR},
+            market_category="crypto",
+            effective_at=recv_ts,
+            asset=discovery.market.asset,
+            horizon=discovery.market.horizon,
         )
 
     def _parse_proxy_depth(
@@ -1429,13 +1446,28 @@ class ShadowDaemon:
         forecast, calibration, forecast_status = self._directional_forecast(
             state, model_status=model_status
         )
-        directional_policy = DirectionalPolicy(
-            minimum_net_edge=Decimal("0.03"),
-            uncertainty_buffer=Decimal("0.01"),
-            minimum_signal_stability=Decimal("0.70"),
-            maximum_flip_rate=Decimal("0.20"),
-            max_forecast_age=timedelta(seconds=5),
-        )
+        bucket_state = self._registry.state_for(state.bucket)
+        v2_artifact = bucket_state.v2_artifact
+        if v2_artifact is not None:
+            directional_policy = DirectionalPolicy(
+                minimum_net_edge=Decimal(str(v2_artifact.min_net_edge)),
+                uncertainty_buffer=Decimal(str(v2_artifact.uncertainty_buffer)),
+                minimum_signal_stability=Decimal("0.70"),
+                maximum_flip_rate=Decimal("0.20"),
+                max_forecast_age=timedelta(seconds=5),
+                target_checkpoint_seconds=Decimal(str(v2_artifact.selected_checkpoint)),
+                checkpoint_tolerance_seconds=Decimal(
+                    str(v2_artifact.checkpoint_tolerance_seconds)
+                ),
+            )
+        else:
+            directional_policy = DirectionalPolicy(
+                minimum_net_edge=Decimal("0.03"),
+                uncertainty_buffer=Decimal("0.01"),
+                minimum_signal_stability=Decimal("0.70"),
+                maximum_flip_rate=Decimal("0.20"),
+                max_forecast_age=timedelta(seconds=5),
+            )
         assessment = assess_directional_edge(
             state.discovery.market,
             state.price_to_beat,
@@ -1480,6 +1512,9 @@ class ShadowDaemon:
                         if calibration is not None
                         else None,
                         uncertainty_buffer=directional_policy.uncertainty_buffer,
+                        governance=governance,
+                        v2_artifact=v2_artifact,
+                        directional_policy=directional_policy,
                     )
                 )
             else:
@@ -1815,6 +1850,9 @@ class ShadowDaemon:
         forecast: ProbabilityForecast | None,
         calibration_version: str | None,
         uncertainty_buffer: Decimal = Decimal("0.01"),
+        governance: ModelGovernanceDecision | None = None,
+        v2_artifact: FiveMinRuntimeArtifact | None = None,
+        directional_policy: DirectionalPolicy | None = None,
     ) -> tuple[bool, dict[str, object], int]:
         assert state.discovery is not None
         market = state.discovery.market
@@ -1840,11 +1878,126 @@ class ShadowDaemon:
             selected_side, OutcomeSide
         ):
             raise RuntimeError("directional TRADE assessment did not carry a candidate")
+        # F05: Reject candidates already expired by the real entry wall clock.
+        if entry_checked_at > candidate.expires_at:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="CANDIDATE_EXPIRED_BEFORE_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "observed_at": state.observed_at.isoformat(),
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "expires_at": candidate.expires_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "CANDIDATE_EXPIRED_BEFORE_ENTRY"}, abstains
         pricing = up_pricing if selected_side is OutcomeSide.UP else down_pricing
         if pricing is None or pricing.vwap is None or pricing.worst_price is None:
             raise RuntimeError("directional TRADE assessment did not carry executable pricing")
+        selected_book = state.up_book if selected_side is OutcomeSide.UP else state.down_book
+        selected_fee = (
+            (state.up_fee_schedule if selected_side is OutcomeSide.UP else state.down_fee_schedule)
+            or state.fee_schedule
+        )
+        if selected_book is None or selected_fee is None:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="BOOK_OR_FEE_UNAVAILABLE_AT_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "BOOK_OR_FEE_UNAVAILABLE_AT_ENTRY"}, abstains
+        if (
+            directional_policy is not None
+            and directional_policy.target_checkpoint_seconds is not None
+            and directional_policy.checkpoint_tolerance_seconds is not None
+        ):
+            entry_tte = Decimal(str((market.window_end - entry_checked_at).total_seconds()))
+            if (
+                abs(entry_tte - directional_policy.target_checkpoint_seconds)
+                > directional_policy.checkpoint_tolerance_seconds
+            ):
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="CHECKPOINT_WINDOW_MISMATCH_AT_ENTRY",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "entry_checked_at": entry_checked_at.isoformat(),
+                        "entry_tte_seconds": str(entry_tte),
+                        "target_checkpoint_seconds": str(
+                            directional_policy.target_checkpoint_seconds
+                        ),
+                        "checkpoint_tolerance_seconds": str(
+                            directional_policy.checkpoint_tolerance_seconds
+                        ),
+                        "label": _PAPER_LABEL,
+                    },
+                )
+                return False, {"router_status": "CHECKPOINT_WINDOW_MISMATCH_AT_ENTRY"}, abstains
+        entry_pricing_policy = PricingPolicy(
+            max_book_age=_RISK_MAX_BOOK_AGE,
+            max_fee_age=timedelta(seconds=30),
+            slippage_buffer_bps=Decimal("10"),
+            fee_buffer_bps=Decimal("500"),
+        )
+        # F05: Verify book and fee freshness at real entry time before risking capital.
+        try:
+            pricing = simulate_depth(
+                selected_book,
+                selected_fee,
+                side=OrderSide.BUY,
+                requested_quantity=pricing.requested_quantity,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=entry_checked_at,
+                policy=entry_pricing_policy,
+            )
+        except PricingUnavailableError as exc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="STALE_BOOK_OR_FEE_AT_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "STALE_BOOK_OR_FEE_AT_ENTRY"}, abstains
+        if (
+            pricing.fill_fraction != Decimal("1")
+            or pricing.all_in_cost_per_share is None
+            or pricing.vwap is None
+            or pricing.worst_price is None
+        ):
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="EXECUTABLE_PRICE_UNAVAILABLE_AT_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "fill_fraction": str(pricing.fill_fraction),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "EXECUTABLE_PRICE_UNAVAILABLE_AT_ENTRY"}, abstains
+
         token_ids = tuple(token.token_id for token in market.tokens)
-        if market.condition_id in self._active_directional_conditions(state.observed_at):
+        if market.condition_id in self._active_directional_conditions(entry_checked_at):
             abstains = self._record_abstain(
                 state,
                 cycle_id=cycle_id,
@@ -1857,7 +2010,7 @@ class ShadowDaemon:
                 {"router_status": "DIRECTIONAL_POSITION_ALREADY_OPEN"},
                 abstains,
             )
-        paper_summary = self._paper_repository.summary(now=state.observed_at)
+        paper_summary = self._paper_repository.summary(now=entry_checked_at)
         open_directional_trades = self._paper_repository.trades(
             strategy=StrategyKind.DIRECTIONAL_EDGE.value,
             status="OPEN",
@@ -1898,26 +2051,44 @@ class ShadowDaemon:
                 },
                 abstains,
             )
-        (
-            candidate,
-            execution_quantity,
-            execution_fee,
-            reduced_stake_payload,
-        ) = _apply_paper_directional_reduced_stake(candidate, pricing, brake)
+        # F06: Compute true risk budget, enforce venue min_order_size + size_step,
+        # re-simulate depth at final share size, and recompute edge/expected_net_value cleanly.
+        size_step = Decimal("0.01")
+        min_order_shares = selected_book.minimum_order_size
+        min_net_edge = (
+            directional_policy.minimum_net_edge
+            if directional_policy is not None
+            else Decimal("0.03")
+        )
+        reduced_stake_payload = brake.payload()
+        spendable_budget = max(
+            Decimal("0"),
+            Decimal(str(paper_summary.get("directional_spendable_capital", "0"))),
+        )
+        max_budget_usdc = min(
+            spendable_budget,
+            _KELLY_SIZING_POLICY.max_stake_usdc,
+            brake.reduced_stake_cap if brake.stake_reduced else _KELLY_SIZING_POLICY.max_stake_usdc,
+        )
+        execution_quantity = pricing.filled_quantity
         kelly_payload: dict[str, object] = {}
+        kelly_active = False
+        current_equity = brake.paper_current_equity or Decimal(PAPER_INITIAL_EQUITY_USDC)
         if (
             assessment.selected_probability is not None
             and pricing.all_in_cost_per_share is not None
             and pricing.filled_quantity > Decimal("0")
         ):
-            current_equity = brake.paper_current_equity or Decimal(PAPER_INITIAL_EQUITY_USDC)
+            kelly_active = True
             kelly = size_binary_fractional_kelly(
                 selected_probability=assessment.selected_probability,
                 uncertainty_buffer=uncertainty_buffer,
                 all_in_cost_per_share=pricing.all_in_cost_per_share,
                 current_equity_usdc=current_equity,
-                max_affordable_capital=candidate.required_capital,
+                max_affordable_capital=max_budget_usdc,
                 policy=_KELLY_SIZING_POLICY,
+                minimum_order_shares=min_order_shares,
+                size_step=size_step,
             )
             kelly_payload = kelly.as_dict()
             if not kelly.approved:
@@ -1929,6 +2100,8 @@ class ShadowDaemon:
                     payload={
                         "candidate_id": candidate.candidate_id,
                         "label": _PAPER_LABEL,
+                        "minimum_order_shares": str(min_order_shares),
+                        "size_step": str(size_step),
                         **reduced_stake_payload,
                         **kelly_payload,
                     },
@@ -1944,21 +2117,309 @@ class ShadowDaemon:
                     },
                     abstains,
                 )
-            if kelly.target_stake_usdc < candidate.required_capital:
-                execution_quantity = kelly.target_shares
-                fee_ratio = execution_quantity / pricing.filled_quantity
-                execution_fee = pricing.total_fee_usdc * fee_ratio
-                expected_net_value = (
-                    candidate.expected_net_value * execution_quantity / pricing.filled_quantity
+            execution_quantity = kelly.target_shares
+        else:
+            if brake.stake_reduced and candidate.required_capital > brake.reduced_stake_cap:
+                raw_shares = brake.reduced_stake_cap / pricing.all_in_cost_per_share
+                steps = (raw_shares / size_step).to_integral_value(rounding=ROUND_DOWN)
+                execution_quantity = steps * size_step
+
+        if execution_quantity < min_order_shares:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="ORDER_SIZE_BELOW_VENUE_MINIMUM",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "execution_quantity": str(execution_quantity),
+                    "minimum_order_shares": str(min_order_shares),
+                    "label": _PAPER_LABEL,
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+            )
+            return (
+                False,
+                {
+                    "router_status": "ORDER_SIZE_BELOW_VENUE_MINIMUM",
+                    "risk_approved": False,
+                    "risk_reasons": ["ORDER_SIZE_BELOW_VENUE_MINIMUM"],
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+                abstains,
+            )
+
+        # F06: Re-simulate depth for the exact final share quantity whenever size changed.
+        def _simulate_final(qty: Decimal) -> DepthSimulation:
+            return simulate_depth(
+                selected_book,
+                selected_fee,
+                side=OrderSide.BUY,
+                requested_quantity=qty,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=entry_checked_at,
+                policy=entry_pricing_policy,
+            )
+
+        try:
+            final_pricing = (
+                pricing
+                if execution_quantity == pricing.requested_quantity
+                else _simulate_final(execution_quantity)
+            )
+        except PricingUnavailableError as exc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="STALE_BOOK_OR_FEE_AT_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "STALE_BOOK_OR_FEE_AT_ENTRY"}, abstains
+
+        if (
+            final_pricing.fill_fraction != Decimal("1")
+            or final_pricing.all_in_cost_per_share is None
+            or final_pricing.vwap is None
+            or final_pricing.worst_price is None
+        ):
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="INSUFFICIENT_DEPTH_FOR_FINAL_SIZE",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "requested_shares": str(execution_quantity),
+                    "fill_fraction": str(final_pricing.fill_fraction),
+                    "label": _PAPER_LABEL,
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+            )
+            return (
+                False,
+                {
+                    "router_status": "INSUFFICIENT_DEPTH_FOR_FINAL_SIZE",
+                    "risk_approved": False,
+                    "risk_reasons": ["INSUFFICIENT_DEPTH_FOR_FINAL_SIZE"],
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+                abstains,
+            )
+
+        # F06 / Round-3: Converge depth-walked re-pricing with fractional Kelly budget so
+        # final_required_capital <= effective_budget_usdc (min(max_budget_usdc, kelly target))
+        # and persisted kelly_payload reflects the actual executed all-in cost per share.
+        final_required_capital = final_pricing.all_in_cost_per_share * execution_quantity
+        effective_budget_usdc = max_budget_usdc
+        budget_reprice_steps = 0
+        max_reprice_steps = 6
+        while True:
+            kelly_target_shares: Decimal | None = None
+            if kelly_active and assessment.selected_probability is not None:
+                kelly_recheck = size_binary_fractional_kelly(
+                    selected_probability=assessment.selected_probability,
+                    uncertainty_buffer=uncertainty_buffer,
+                    all_in_cost_per_share=final_pricing.all_in_cost_per_share,
+                    current_equity_usdc=current_equity,
+                    max_affordable_capital=max_budget_usdc,
+                    policy=_KELLY_SIZING_POLICY,
+                    minimum_order_shares=min_order_shares,
+                    size_step=size_step,
                 )
-                candidate = replace(
-                    candidate,
-                    required_capital=kelly.target_stake_usdc,
-                    expected_net_value=expected_net_value,
+                kelly_payload = kelly_recheck.as_dict()
+                if not kelly_recheck.approved:
+                    abstains = self._record_abstain(
+                        state,
+                        cycle_id=cycle_id,
+                        strategy=StrategyKind.DIRECTIONAL_EDGE,
+                        reason=kelly_recheck.reason,
+                        payload={
+                            "candidate_id": candidate.candidate_id,
+                            "final_shares": str(execution_quantity),
+                            "final_all_in_cost": str(final_pricing.all_in_cost_per_share),
+                            "max_budget_usdc": str(max_budget_usdc),
+                            "budget_reprice_steps": budget_reprice_steps,
+                            "label": _PAPER_LABEL,
+                            **reduced_stake_payload,
+                            **kelly_payload,
+                        },
+                    )
+                    return (
+                        False,
+                        {
+                            "router_status": kelly_recheck.reason,
+                            "risk_approved": False,
+                            "risk_reasons": [kelly_recheck.reason],
+                            **reduced_stake_payload,
+                            **kelly_payload,
+                        },
+                        abstains,
+                    )
+                effective_budget_usdc = min(max_budget_usdc, kelly_recheck.target_stake_usdc)
+                kelly_target_shares = kelly_recheck.target_shares
+
+            exceeds_budget = (
+                effective_budget_usdc > Decimal("0")
+                and final_required_capital > effective_budget_usdc
+            )
+            exceeds_kelly_shares = (
+                kelly_target_shares is not None and execution_quantity > kelly_target_shares
+            )
+            if not (exceeds_budget or exceeds_kelly_shares):
+                break
+            if budget_reprice_steps >= max_reprice_steps:
+                break
+            budget_reprice_steps += 1
+            shrunk_steps = (
+                (effective_budget_usdc / final_pricing.all_in_cost_per_share) / size_step
+            ).to_integral_value(rounding=ROUND_DOWN)
+            shrunk_qty = shrunk_steps * size_step
+            if kelly_target_shares is not None:
+                shrunk_qty = min(shrunk_qty, kelly_target_shares)
+            if shrunk_qty >= execution_quantity:
+                shrunk_qty = execution_quantity - size_step
+            if shrunk_qty < min_order_shares:
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="KELLY_STAKE_BELOW_MIN_ORDER_SIZE",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "shrunk_shares": str(shrunk_qty),
+                        "minimum_order_shares": str(min_order_shares),
+                        "max_budget_usdc": str(max_budget_usdc),
+                        "effective_budget_usdc": str(effective_budget_usdc),
+                        "budget_reprice_steps": budget_reprice_steps,
+                        "label": _PAPER_LABEL,
+                        **reduced_stake_payload,
+                        **kelly_payload,
+                    },
                 )
+                return (
+                    False,
+                    {
+                        "router_status": "KELLY_STAKE_BELOW_MIN_ORDER_SIZE",
+                        "risk_approved": False,
+                        "risk_reasons": ["KELLY_STAKE_BELOW_MIN_ORDER_SIZE"],
+                        **reduced_stake_payload,
+                        **kelly_payload,
+                    },
+                    abstains,
+                )
+            execution_quantity = shrunk_qty
+            final_pricing = _simulate_final(execution_quantity)
+            if (
+                final_pricing.fill_fraction != Decimal("1")
+                or final_pricing.all_in_cost_per_share is None
+                or final_pricing.vwap is None
+                or final_pricing.worst_price is None
+            ):
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="INSUFFICIENT_DEPTH_FOR_FINAL_SIZE",
+                    payload={"candidate_id": candidate.candidate_id, "label": _PAPER_LABEL},
+                )
+                return False, {"router_status": "INSUFFICIENT_DEPTH_FOR_FINAL_SIZE"}, abstains
+            final_required_capital = final_pricing.all_in_cost_per_share * execution_quantity
+
+        if effective_budget_usdc > Decimal("0") and final_required_capital > effective_budget_usdc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="KELLY_BUDGET_EXCEEDED_AFTER_REPRICE",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "final_shares": str(execution_quantity),
+                    "final_required_capital_usdc": str(final_required_capital),
+                    "max_budget_usdc": str(max_budget_usdc),
+                    "effective_budget_usdc": str(effective_budget_usdc),
+                    "budget_reprice_steps": budget_reprice_steps,
+                    "label": _PAPER_LABEL,
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+            )
+            return (
+                False,
+                {
+                    "router_status": "KELLY_BUDGET_EXCEEDED_AFTER_REPRICE",
+                    "risk_approved": False,
+                    "risk_reasons": ["KELLY_BUDGET_EXCEEDED_AFTER_REPRICE"],
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+                abstains,
+            )
+
+        pricing = final_pricing
+        assert pricing.all_in_cost_per_share is not None
+        assert pricing.vwap is not None
+        assert pricing.worst_price is not None
+        execution_fee = pricing.total_fee_usdc
+        final_net_edge = (
+            assessment.selected_probability - pricing.all_in_cost_per_share - uncertainty_buffer
+            if assessment.selected_probability is not None
+            else (assessment.net_edge or Decimal("0"))
+        )
+        if final_net_edge < min_net_edge:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="NET_EDGE_BELOW_MINIMUM_AFTER_RESIZE",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "final_shares": str(execution_quantity),
+                    "final_all_in_cost": str(pricing.all_in_cost_per_share),
+                    "final_net_edge": str(final_net_edge),
+                    "minimum_net_edge": str(min_net_edge),
+                    "label": _PAPER_LABEL,
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+            )
+            return (
+                False,
+                {
+                    "router_status": "NET_EDGE_BELOW_MINIMUM_AFTER_RESIZE",
+                    "risk_approved": False,
+                    "risk_reasons": ["NET_EDGE_BELOW_MINIMUM_AFTER_RESIZE"],
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+                abstains,
+            )
+        # Recompute expected_net_value directly from final edge * final shares (no double division).
+        candidate = replace(
+            candidate,
+            required_capital=final_required_capital,
+            expected_net_value=final_net_edge * execution_quantity,
+        )
         sizing_payload = {
             **reduced_stake_payload,
             **kelly_payload,
+            "minimum_order_shares": str(min_order_shares),
+            "size_step": str(size_step),
+            "final_shares": str(execution_quantity),
+            "final_all_in_cost": str(pricing.all_in_cost_per_share),
+            "final_required_capital_usdc": str(final_required_capital),
+            "max_budget_usdc": str(max_budget_usdc),
+            "budget_reprice_steps": budget_reprice_steps,
+            "final_net_edge": str(final_net_edge),
             "underdog_selected": (
                 assessment.selected_probability is not None
                 and assessment.selected_probability < Decimal("0.50")
@@ -2014,7 +2475,7 @@ class ShadowDaemon:
                     Decimal("1"),
                 ),
             ),
-            snapshot=self._router_snapshot_from_paper(state.observed_at),
+            snapshot=self._router_snapshot_from_paper(entry_checked_at),
             available_capital=capital.spendable_decimal,
             policy=RouterPolicy(
                 "v3.15.4-directional-router",
@@ -2025,7 +2486,7 @@ class ShadowDaemon:
                 ),
                 False,
             ),
-            now=state.observed_at,
+            now=entry_checked_at,
         )
         if routing.selected is None:
             abstains = self._record_abstain(
@@ -2036,10 +2497,11 @@ class ShadowDaemon:
                 payload={"candidate_id": candidate.candidate_id, "label": _PAPER_LABEL},
             )
             return False, {"router_status": "ROUTER_REJECTED_DIRECTIONAL"}, abstains
+        # F07: Use UTC-day settled PnL for daily loss checks; keep cumulative equity/DD separate.
         portfolio_state = self._portfolio_state_from_paper(
-            state.observed_at,
+            entry_checked_at,
             bankroll_key="directional_spendable_capital",
-            realized_pnl_key="directional_realized_pnl",
+            realized_pnl_key="directional_realized_pnl_today",
         )
         risk = _risk_decision(
             candidate,
@@ -2049,12 +2511,13 @@ class ShadowDaemon:
             approved_id=f"risk:{candidate.candidate_id}",
             pricing=pricing,
             required_shares=execution_quantity,
+            assessed_at=entry_checked_at,
         )
         if not risk.approved:
             risk_diagnostics = _portfolio_risk_diagnostics(
                 portfolio_state,
                 risk.reason_codes,
-                state.observed_at,
+                entry_checked_at,
             )
             abstains = self._record_abstain(
                 state,
@@ -2081,6 +2544,79 @@ class ShadowDaemon:
                 },
                 abstains,
             )
+        submitted_at = self._clock.utc_now()
+        if submitted_at > candidate.expires_at or submitted_at >= market.window_end:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="CANDIDATE_EXPIRED_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "expires_at": candidate.expires_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "CANDIDATE_EXPIRED_BEFORE_SUBMIT"}, abstains
+        if (
+            directional_policy is not None
+            and directional_policy.target_checkpoint_seconds is not None
+            and directional_policy.checkpoint_tolerance_seconds is not None
+        ):
+            submit_tte = Decimal(str((market.window_end - submitted_at).total_seconds()))
+            if (
+                abs(submit_tte - directional_policy.target_checkpoint_seconds)
+                > directional_policy.checkpoint_tolerance_seconds
+            ):
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="CHECKPOINT_WINDOW_MISMATCH_BEFORE_SUBMIT",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "submitted_at": submitted_at.isoformat(),
+                        "submit_tte_seconds": str(submit_tte),
+                        "target_checkpoint_seconds": str(
+                            directional_policy.target_checkpoint_seconds
+                        ),
+                        "checkpoint_tolerance_seconds": str(
+                            directional_policy.checkpoint_tolerance_seconds
+                        ),
+                        "label": _PAPER_LABEL,
+                    },
+                )
+                return (
+                    False,
+                    {"router_status": "CHECKPOINT_WINDOW_MISMATCH_BEFORE_SUBMIT"},
+                    abstains,
+                )
+        try:
+            simulate_depth(
+                selected_book,
+                selected_fee,
+                side=OrderSide.BUY,
+                requested_quantity=execution_quantity,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_pricing_policy,
+            )
+        except PricingUnavailableError as exc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="STALE_BOOK_OR_FEE_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "STALE_BOOK_OR_FEE_BEFORE_SUBMIT"}, abstains
         plan = build_directional_paper_plan(
             candidate,
             market,
@@ -2088,10 +2624,11 @@ class ShadowDaemon:
             decision_id=f"decision:{candidate.candidate_id}",
             quantity=execution_quantity,
             limit_price=pricing.worst_price,
-            created_at=state.observed_at,
+            created_at=submitted_at,
         )
+        filled_at = self._clock.utc_now()
         gateway = PaperGateway(self._paper_repository)
-        result = gateway.execute(
+        result, trade = gateway.execute_with_trade_snapshot(
             plan,
             (
                 PaperFillEvidence(
@@ -2099,24 +2636,19 @@ class ShadowDaemon:
                     execution_quantity,
                     pricing.vwap,
                     execution_fee,
-                    state.observed_at,
-                    state.observed_at,
+                    selected_book.lineage.source_ts or state.observed_at,
+                    filled_at,
                 ),
             ),
-            now=state.observed_at,
+            now=filled_at,
             kill_switch_active=False,
             ledger_reconciled=True,
-        )
-        trade = self._paper_repository.save_trade_snapshot(
-            trade_id=plan.idempotency_key,
-            decision_id=plan.decision_id,
             strategy=StrategyKind.DIRECTIONAL_EDGE.value,
             asset=market.asset.value,
             horizon=market.horizon.value,
             condition_id=market.condition_id,
             side=selected_side.value,
-            status="OPEN" if result.fills else "ACKNOWLEDGED",
-            payload={
+            trade_payload={
                 "asset": market.asset.value,
                 "horizon": market.horizon.value,
                 "condition_id": market.condition_id,
@@ -2124,29 +2656,82 @@ class ShadowDaemon:
                 "window_start": market.window_start.isoformat(),
                 "window_end": market.window_end.isoformat(),
                 "side": selected_side.value,
+                "observed_at": state.observed_at.isoformat(),
+                "decision_at": entry_checked_at.isoformat(),
+                "submitted_at": submitted_at.isoformat(),
+                "filled_at": filled_at.isoformat(),
                 "ptb": str(state.price_to_beat.value)
                 if state.price_to_beat is not None
                 else None,
                 "p_up": str(forecast.p_up) if forecast is not None else None,
                 "p_down": str(forecast.p_down) if forecast is not None else None,
-                "executable_cost": str(assessment.executable_cost),
+                "executable_cost": str(pricing.all_in_cost_per_share),
                 "entry_vwap": str(pricing.vwap),
                 "fee": str(execution_fee),
-                "net_edge": str(assessment.net_edge),
+                "fee_formula_version": pricing.fee_formula_version,
+                "fee_schedule_version": pricing.fee_schedule_version,
+                "fee_rate": str(pricing.fee_rate) if pricing.fee_rate is not None else None,
+                "fee_exponent": (
+                    str(pricing.fee_exponent) if pricing.fee_exponent is not None else None
+                ),
+                "net_edge": str(final_net_edge),
+                "expected_net_value": str(candidate.expected_net_value),
                 "stake": str(candidate.required_capital),
                 "cost_basis_usdc": str(candidate.required_capital),
                 "shares": str(execution_quantity),
                 "model_version": forecast.model_version if forecast is not None else None,
+                "model_artifact_checksum": (
+                    v2_artifact.artifact_checksum
+                    if v2_artifact is not None
+                    else governance.artifact_checksum
+                    if governance is not None
+                    else None
+                ),
+                "promotion_id": governance.promotion_id if governance is not None else None,
+                "promoted_at": (
+                    governance.promoted_at.isoformat()
+                    if governance is not None and governance.promoted_at is not None
+                    else None
+                ),
+                "model_frozen_at": (
+                    v2_artifact.trained_through.isoformat() if v2_artifact is not None else None
+                ),
+                "selected_checkpoint": (
+                    v2_artifact.selected_checkpoint if v2_artifact is not None else None
+                ),
+                "checkpoint_tolerance_seconds": (
+                    v2_artifact.checkpoint_tolerance_seconds if v2_artifact is not None else None
+                ),
+                "decision_policy": (
+                    {
+                        "min_net_edge": str(directional_policy.minimum_net_edge),
+                        "uncertainty_buffer": str(directional_policy.uncertainty_buffer),
+                        "target_checkpoint_seconds": (
+                            str(directional_policy.target_checkpoint_seconds)
+                            if directional_policy.target_checkpoint_seconds is not None
+                            else None
+                        ),
+                        "checkpoint_tolerance_seconds": (
+                            str(directional_policy.checkpoint_tolerance_seconds)
+                            if directional_policy.checkpoint_tolerance_seconds is not None
+                            else None
+                        ),
+                    }
+                    if directional_policy is not None
+                    else None
+                ),
                 "calibration_version": calibration_version,
                 "risk_decision_id": risk.risk_decision_id,
                 "risk_approved": True,
                 **sizing_payload,
-                "fill_status": "FILLED" if result.fills else "ACKNOWLEDGED",
                 "position_status": "OPEN",
                 "real_order_submission": False,
                 "label": _PAPER_LABEL,
             },
             observed_at=state.observed_at,
+            decision_at=entry_checked_at,
+            submitted_at=submitted_at,
+            filled_at=filled_at,
         )
         return (
             True,
@@ -2209,7 +2794,7 @@ class ShadowDaemon:
         now: datetime,
         *,
         bankroll_key: str = "spendable_capital",
-        realized_pnl_key: str = "realized_pnl",
+        realized_pnl_key: str = "realized_pnl_today",
     ) -> PortfolioState:
         summary = self._paper_repository.summary(now=now)
         consecutive_losses = int(str(summary["current_losing_streak"]))
@@ -2928,7 +3513,80 @@ class ShadowDaemon:
             state.observed_at,
             min(market.window_end, state.observed_at + timedelta(seconds=5)),
         )
-        paper_summary = self._paper_repository.summary(now=state.observed_at)
+        # F05: Reject expired structural candidates and stale books/fees at real entry clock.
+        if entry_checked_at > candidate.expires_at:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="CANDIDATE_EXPIRED_BEFORE_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "observed_at": state.observed_at.isoformat(),
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "expires_at": candidate.expires_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return
+        up_fee = state.up_fee_schedule or state.fee_schedule
+        down_fee = state.down_fee_schedule or state.fee_schedule
+        if (
+            state.up_book is None
+            or state.down_book is None
+            or up_fee is None
+            or down_fee is None
+        ):
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="BOOK_OR_FEE_UNAVAILABLE_AT_ENTRY",
+                payload={"candidate_id": candidate.candidate_id, "label": _PAPER_LABEL},
+            )
+            return
+        entry_policy = PricingPolicy(
+            max_book_age=_RISK_MAX_BOOK_AGE,
+            max_fee_age=timedelta(seconds=30),
+            slippage_buffer_bps=Decimal("10"),
+            fee_buffer_bps=Decimal("500"),
+        )
+        try:
+            simulate_depth(
+                state.up_book,
+                up_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.up.requested_quantity,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=entry_checked_at,
+                policy=entry_policy,
+            )
+            simulate_depth(
+                state.down_book,
+                down_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.down.requested_quantity,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=entry_checked_at,
+                policy=entry_policy,
+            )
+        except PricingUnavailableError as exc:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="STALE_BOOK_OR_FEE_AT_ENTRY",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "entry_checked_at": entry_checked_at.isoformat(),
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return
+        paper_summary = self._paper_repository.summary(now=entry_checked_at)
         capital = _paper_capital_gate(paper_summary, candidate.required_capital)
         if capital.status != "PAPER_CAPITAL_OK":
             self._record_abstain(
@@ -2962,7 +3620,7 @@ class ShadowDaemon:
                     Decimal("1"),
                 ),
             ),
-            snapshot=self._router_snapshot_from_paper(state.observed_at),
+            snapshot=self._router_snapshot_from_paper(entry_checked_at),
             available_capital=capital.spendable_decimal,
             policy=RouterPolicy(
                 "v3.15.1-shadow-router",
@@ -2973,7 +3631,7 @@ class ShadowDaemon:
                 ),
                 False,
             ),
-            now=state.observed_at,
+            now=entry_checked_at,
         )
         if routing.selected is None:
             self._record_abstain(
@@ -2988,8 +3646,11 @@ class ShadowDaemon:
             candidate,
             market,
             state,
-            portfolio_state=self._portfolio_state_from_paper(state.observed_at),
+            portfolio_state=self._portfolio_state_from_paper(
+                entry_checked_at, realized_pnl_key="structural_realized_pnl_today"
+            ),
             approved_id=f"risk:{candidate.candidate_id}",
+            assessed_at=entry_checked_at,
         )
         if not risk.approved:
             self._record_abstain(
@@ -3000,16 +3661,66 @@ class ShadowDaemon:
                 payload={"candidate_id": candidate.candidate_id, "label": _PAPER_LABEL},
             )
             return
+        submitted_at = self._clock.utc_now()
+        if submitted_at > candidate.expires_at or submitted_at >= market.window_end:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="CANDIDATE_EXPIRED_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return
+        try:
+            simulate_depth(
+                state.up_book,
+                up_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.shares,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_policy,
+            )
+            simulate_depth(
+                state.down_book,
+                down_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.shares,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_policy,
+            )
+        except PricingUnavailableError as exc:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="STALE_BOOK_OR_FEE_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return
         plan = build_structural_buy_merge_paper_plan(
             candidate,
             market,
             opportunity,
             risk,
             decision_id=f"decision:{candidate.candidate_id}",
-            created_at=state.observed_at,
+            created_at=submitted_at,
         )
+        filled_at = self._clock.utc_now()
         gateway = PaperGateway(self._paper_repository)
-        result = gateway.execute(
+        gateway.execute_with_trade_snapshot(
             plan,
             (
                 PaperFillEvidence(
@@ -3017,38 +3728,37 @@ class ShadowDaemon:
                     opportunity.up.filled_quantity,
                     opportunity.up.vwap,
                     opportunity.up.total_fee_usdc,
-                    state.observed_at,
-                    state.observed_at,
+                    state.up_book.lineage.source_ts or state.observed_at,
+                    filled_at,
                 ),
                 PaperFillEvidence(
                     plan.intents[1].client_order_id,
                     opportunity.down.filled_quantity,
                     opportunity.down.vwap,
                     opportunity.down.total_fee_usdc,
-                    state.observed_at,
-                    state.observed_at,
+                    state.down_book.lineage.source_ts or state.observed_at,
+                    filled_at,
                 ),
             ),
-            now=state.observed_at,
+            now=filled_at,
             kill_switch_active=False,
             ledger_reconciled=True,
-        )
-        self._paper_repository.save_trade_snapshot(
-            trade_id=plan.idempotency_key,
-            decision_id=plan.decision_id,
             strategy=StrategyKind.STRUCTURAL_ARBITRAGE.value,
             asset=market.asset.value,
             horizon=market.horizon.value,
             condition_id=market.condition_id,
             side="BUY_MERGE",
-            status="OPEN" if result.fills else "ACKNOWLEDGED",
-            payload={
+            trade_payload={
                 "asset": market.asset.value,
                 "horizon": market.horizon.value,
                 "condition_id": market.condition_id,
                 "market_id": market.market_id,
                 "window_start": market.window_start.isoformat(),
                 "window_end": market.window_end.isoformat(),
+                "observed_at": state.observed_at.isoformat(),
+                "decision_at": entry_checked_at.isoformat(),
+                "submitted_at": submitted_at.isoformat(),
+                "filled_at": filled_at.isoformat(),
                 "shares": str(opportunity.shares),
                 "entry_vwap": str(opportunity.combined_price_per_share),
                 "fee": str(opportunity.up.total_fee_usdc + opportunity.down.total_fee_usdc),
@@ -3066,12 +3776,14 @@ class ShadowDaemon:
                 "down_vwap": str(opportunity.down.vwap),
                 "up_fee": str(opportunity.up.total_fee_usdc),
                 "down_fee": str(opportunity.down.total_fee_usdc),
-                "fill_status": "FILLED" if result.fills else "ACKNOWLEDGED",
                 "position_status": "OPEN",
                 "model_version": "MODEL_FREE",
                 "label": _PAPER_LABEL,
             },
             observed_at=state.observed_at,
+            decision_at=entry_checked_at,
+            submitted_at=submitted_at,
+            filled_at=filled_at,
         )
 
     def _record_abstain(
@@ -3200,7 +3912,14 @@ def _shared_fee_schedule(
 ) -> FeeSchedule | None:
     if up_fee is None or down_fee is None:
         return None
-    if up_fee.taker_base_bps != down_fee.taker_base_bps:
+    if (
+        up_fee.taker_base_bps != down_fee.taker_base_bps
+        or up_fee.taker_fee_mode != down_fee.taker_fee_mode
+        or up_fee.rate != down_fee.rate
+        or up_fee.exponent != down_fee.exponent
+        or up_fee.schedule_version != down_fee.schedule_version
+        or up_fee.market_category != down_fee.market_category
+    ):
         return None
     return up_fee
 
@@ -3265,6 +3984,8 @@ def _pipeline_payload(state: ShadowMarketState) -> dict[str, object]:
         "official_status": "OFFICIAL_REFERENCE_READY"
         if state.official_reference is not None
         else "OFFICIAL_REFERENCE_UNAVAILABLE",
+        "live_official_stream_ready": state.live_official_stream_ready,
+        "ptb_ready": state.price_to_beat is not None,
         "ptb_status": state.ptb_status,
         "ptb_reason": state.ptb_reason,
         "ptb_value": str(state.price_to_beat.value) if state.price_to_beat is not None else None,
@@ -3495,7 +4216,14 @@ async def run_daemon(
             window_id=evidence_window.window_id,
             code_commit=commit,
         )
-        chainlink = ChainlinkTwapCollector(transport, clock)
+        polybolt_credentials = PolyBoltCredentials.from_env()
+        chainlink_provider_mode = os.environ.get("DIRECTION_ENGINE_CHAINLINK_PROVIDER", "auto")
+        chainlink = ChainlinkTwapCollector(
+            transport,
+            clock,
+            provider_mode=chainlink_provider_mode,
+            polybolt_credentials=polybolt_credentials,
+        )
         binance_hourly = BinanceHourlyOfficialCollector(transport, clock)
         ptb_policy = ReferenceFreshnessPolicy(
             max_source_age=timedelta(seconds=120),
@@ -3511,11 +4239,13 @@ async def run_daemon(
         feature_state = ExternalTemporalState(
             max_age=timedelta(seconds=180),
             minimum_points=3,
+            minimum_span=timedelta(seconds=60),
             deduplicate_source_identities=True,
         )
         diagnostic_feature_state = ExternalTemporalState(
             max_age=timedelta(seconds=180),
             minimum_points=3,
+            minimum_span=timedelta(seconds=60),
             deduplicate_source_identities=True,
         )
         binance_collector = BinanceExternalCollector(
@@ -3719,19 +4449,16 @@ def _checkpoint_valuation_pricing(
         implied_p_up_mid = Decimal("1") - down_mid
     up_fee = state.up_fee_schedule or state.fee_schedule
     down_fee = state.down_fee_schedule or state.fee_schedule
-    fee_mode = (
-        up_fee.taker_fee_mode
-        if up_fee is not None
-        else down_fee.taker_fee_mode
-        if down_fee is not None
-        else None
-    )
+    ref_fee = up_fee or down_fee
+    ref_pricing = up_pricing or down_pricing
+    fee_mode = ref_fee.taker_fee_mode if ref_fee is not None else None
     return {
         "pricing_status": pricing_status,
         "up_best_bid": str(up_bid) if up_bid is not None else None,
         "up_best_ask": str(up_ask) if up_ask is not None else None,
         "up_mid": str(up_mid) if up_mid is not None else None,
         "up_all_in_cost": _pricing_cost_payload(up_pricing),
+        "up_fill_fraction": str(up_pricing.fill_fraction) if up_pricing is not None else None,
         "up_spread": str(up_spread) if up_spread is not None else None,
         "up_executable_depth": (
             str(up_pricing.executable_depth) if up_pricing is not None else None
@@ -3740,12 +4467,32 @@ def _checkpoint_valuation_pricing(
         "down_best_ask": str(down_ask) if down_ask is not None else None,
         "down_mid": str(down_mid) if down_mid is not None else None,
         "down_all_in_cost": _pricing_cost_payload(down_pricing),
+        "down_fill_fraction": str(down_pricing.fill_fraction) if down_pricing is not None else None,
         "down_spread": str(down_spread) if down_spread is not None else None,
         "down_executable_depth": (
             str(down_pricing.executable_depth) if down_pricing is not None else None
         ),
         "implied_p_up_mid": str(implied_p_up_mid) if implied_p_up_mid is not None else None,
         "fee_formula_mode": fee_mode,
+        "fee_formula_version": (
+            ref_pricing.fee_formula_version if ref_pricing is not None else None
+        ),
+        "fee_schedule_version": ref_fee.schedule_version if ref_fee is not None else None,
+        "fee_market_category": ref_fee.market_category if ref_fee is not None else None,
+        "fee_rate": str(ref_fee.rate) if ref_fee is not None and ref_fee.rate is not None else None,
+        "fee_exponent": (
+            str(ref_fee.exponent)
+            if ref_fee is not None and ref_fee.exponent is not None
+            else None
+        ),
+        "fee_effective_from": (
+            ref_fee.effective_from.isoformat()
+            if ref_fee is not None and ref_fee.effective_from is not None
+            else None
+        ),
+        "fee_buffer_bps": (
+            str(ref_pricing.fee_buffer_bps) if ref_pricing is not None else None
+        ),
         "up_taker_base_bps": str(up_fee.taker_base_bps) if up_fee is not None else None,
         "down_taker_base_bps": str(down_fee.taker_base_bps) if down_fee is not None else None,
     }
@@ -3760,13 +4507,16 @@ def _risk_decision(
     approved_id: str,
     pricing: DepthSimulation | None = None,
     required_shares: Decimal | None = None,
+    assessed_at: datetime | None = None,
 ) -> RiskDecision:
+    effective_assessed_at = assessed_at if assessed_at is not None else state.observed_at
     paper_equity = Decimal(PAPER_INITIAL_EQUITY_USDC)
     liquidity = _build_risk_liquidity_evidence(
         candidate=candidate,
         state=state,
         pricing=pricing,
         required_shares=required_shares,
+        assessed_at=effective_assessed_at,
     )
     max_total_exposure = paper_equity * _PAPER_MAX_OPEN_EXPOSURE_RATIO
     max_per_asset = paper_equity * _RISK_MAX_PER_ASSET_EXPOSURE_RATIO
@@ -3784,7 +4534,15 @@ def _risk_decision(
         liquidity=liquidity,
         state=portfolio_state
         or PortfolioState(
-            paper_equity, (), Decimal("0"), Decimal("0"), 0, None, False, True, state.observed_at
+            paper_equity,
+            (),
+            Decimal("0"),
+            Decimal("0"),
+            0,
+            None,
+            False,
+            True,
+            effective_assessed_at,
         ),
         policy=RiskPolicy(
             maximum_positions=_PAPER_MAX_OPEN_DIRECTIONAL_POSITIONS,
@@ -3804,7 +4562,7 @@ def _risk_decision(
             minimum_depth_persistence=Decimal("0"),
             minimum_persistence_observations=1,
         ),
-        assessed_at=state.observed_at,
+        assessed_at=effective_assessed_at,
         risk_decision_id=approved_id,
     )
 
@@ -3815,7 +4573,9 @@ def _build_risk_liquidity_evidence(
     state: ShadowMarketState,
     pricing: DepthSimulation | None,
     required_shares: Decimal | None,
+    assessed_at: datetime | None = None,
 ) -> LiquidityEvidence | None:
+    reference_now = assessed_at if assessed_at is not None else state.observed_at
     if candidate.strategy is StrategyKind.DIRECTIONAL_EDGE:
         if candidate.outcome_side is OutcomeSide.DOWN:
             book = state.down_book
@@ -3826,12 +4586,15 @@ def _build_risk_liquidity_evidence(
         if book is None or not book.asks or not book.bids:
             return None
         book_ts = book.lineage.source_ts or book.lineage.recv_ts
-        if book_ts > state.observed_at:
+        if book_ts > reference_now:
             observed_at = book_ts
             source_age = timedelta(0)
         else:
-            observed_at = state.observed_at
-            source_age = state.observed_at - book_ts
+            observed_at = reference_now
+            source_age = max(
+                reference_now - book_ts,
+                max(timedelta(0), reference_now - book.lineage.recv_ts),
+            )
         spread = max(Decimal("0"), min(Decimal("1"), book.asks[0].price - book.bids[0].price))
         ask_depth = sum((level.quantity for level in book.asks), Decimal("0"))
         executable_depth = pricing.executable_depth if pricing is not None else ask_depth
@@ -3878,12 +4641,12 @@ def _build_risk_liquidity_evidence(
     up_ts = up_book.lineage.source_ts or up_book.lineage.recv_ts
     down_ts = down_book.lineage.source_ts or down_book.lineage.recv_ts
     latest_ts = max(up_ts, down_ts)
-    if latest_ts > state.observed_at:
+    if latest_ts > reference_now:
         observed_at = latest_ts
         source_age = timedelta(0)
     else:
-        observed_at = state.observed_at
-        source_age = max(state.observed_at - up_ts, state.observed_at - down_ts)
+        observed_at = reference_now
+        source_age = max(reference_now - up_ts, reference_now - down_ts)
     up_spread = max(Decimal("0"), min(Decimal("1"), up_book.asks[0].price - up_book.bids[0].price))
     down_spread = max(
         Decimal("0"), min(Decimal("1"), down_book.asks[0].price - down_book.bids[0].price)
@@ -3932,13 +4695,25 @@ def _feature_vector_payload(features: FeatureVector | None) -> dict[str, object]
 
 
 def _pricing_cost_payload(pricing: DepthSimulation | None) -> str | None:
-    if pricing is None or pricing.all_in_cost_per_share is None:
+    """Return executable all-in cost only for complete fills (EXTRA-1)."""
+
+    if (
+        pricing is None
+        or pricing.fill_fraction != Decimal("1")
+        or pricing.all_in_cost_per_share is None
+    ):
         return None
     return str(pricing.all_in_cost_per_share)
 
 
 def _pricing_cost_float(pricing: DepthSimulation | None) -> float | None:
-    if pricing is None or pricing.all_in_cost_per_share is None:
+    """Return float executable all-in cost only for complete fills (EXTRA-1)."""
+
+    if (
+        pricing is None
+        or pricing.fill_fraction != Decimal("1")
+        or pricing.all_in_cost_per_share is None
+    ):
         return None
     value = float(pricing.all_in_cost_per_share)
     return value if 0 < value < 1 else None
@@ -4072,6 +4847,8 @@ def _prospective_side_pricing_reason(
     if "stale" in directional_pricing_status.lower():
         return "STALE_BOOK" if "book" in directional_pricing_status.lower() else "FEE_UNAVAILABLE"
     if pricing is not None and pricing.all_in_cost_per_share is not None:
+        if pricing.fill_fraction != Decimal("1"):
+            return "PARTIAL_FILL_DEPTH_INSUFFICIENT"
         return "READY"
     if not book.asks:
         return "NO_ASK_DEPTH"

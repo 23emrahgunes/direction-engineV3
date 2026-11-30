@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from direction_engine_v3.domain import ProbabilityForecast
@@ -44,6 +45,8 @@ class ModelGovernanceDecision:
     reason: str
     model_version: str | None = None
     promotion_id: str | None = None
+    artifact_checksum: str | None = None
+    promoted_at: datetime | None = None
 
     @property
     def paper_execution_allowed(self) -> bool:
@@ -60,6 +63,8 @@ class ModelGovernanceDecision:
             "model_governance_state": self.state.value,
             "execution_permission": self.execution_permission.value,
             "promotion_id": self.promotion_id,
+            "artifact_checksum": self.artifact_checksum,
+            "promoted_at": self.promoted_at.isoformat() if self.promoted_at is not None else None,
             "governance_rejection_reason": self.reason
             if not self.paper_execution_allowed
             else None,
@@ -92,6 +97,8 @@ def directional_paper_governance_decision(
                 reason="PROMOTED_MODEL_AUTHORIZED",
                 model_version=model_version,
                 promotion_id=promoted.promotion_id,
+                artifact_checksum=promoted.artifact_checksum,
+                promoted_at=promoted.promoted_at,
             )
     if model_version == PAPER_RESEARCH_BASELINE_MODEL_VERSION:
         state = ModelGovernanceState.HISTORICAL_RESEARCH_ONLY

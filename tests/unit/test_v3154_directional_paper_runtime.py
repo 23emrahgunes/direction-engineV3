@@ -317,6 +317,24 @@ def test_paper_registry_rejects_mixed_feature_schema_versions(tmp_path) -> None:
 def _training_payload(
     *, value: str = "0.01", feature_set_version: str = "feature-set"
 ) -> dict[str, object]:
+    base_features = {
+        "ptb_normalized_distance": value,
+        "log_moneyness": value,
+        "tte_fraction": "0.5",
+        "twap_lock_fraction": "0.2",
+        "short_return": "0.01",
+        "medium_return": "0.01",
+        "momentum": "0.01",
+        "realized_volatility": "0.001",
+        "volatility_acceleration": "0",
+        "spot_perp_basis": "0",
+        "external_book_imbalance": "0.20",
+        "microprice_distance": "0.01",
+        "trade_imbalance": "0.20",
+        "signal_stability": "0.90",
+        "flip_rate": "0.05",
+        "regime_score": "0.20",
+    }
     return {
         "feature_vector": {
             "market_id": "market",
@@ -326,11 +344,12 @@ def _training_payload(
             "generated_at": NOW.isoformat(),
             "features": [
                 {
-                    "name": "ptb_normalized_distance",
-                    "value": value,
+                    "name": name,
+                    "value": feat_val,
                     "source": "BINANCE_EXTERNAL_FEATURES",
                     "source_ts": NOW.isoformat(),
                 }
+                for name, feat_val in base_features.items()
             ],
         },
         "price_to_beat": {

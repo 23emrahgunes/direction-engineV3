@@ -7,7 +7,7 @@ fraction and hard USDC bounds. Never applies martingale or loss-recovery sizing.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from direction_engine_v3.domain._validation import require_decimal
 
@@ -81,6 +81,7 @@ def size_binary_fractional_kelly(
     max_affordable_capital: Decimal,
     policy: KellySizingPolicy | None = None,
     minimum_order_shares: Decimal | None = None,
+    size_step: Decimal | None = None,
 ) -> KellySizingDecision:
     """Compute conservative Fractional Kelly stake for a binary contract paying 1.0 on win.
 
@@ -88,6 +89,9 @@ def size_binary_fractional_kelly(
     executable cost c in (0, 1):
         f* = (p_eff - c) / (1 - c)
     Applied fraction is min(kelly_fraction * f*, max_equity_fraction_per_trade).
+    Final share quantity is quantized down to ``size_step`` (when provided) so the
+    resulting order never exceeds the risk budget, and fails closed if below
+    ``minimum_order_shares`` or ``min_stake_usdc``.
     """
 
     active_policy = policy or KellySizingPolicy()
@@ -100,6 +104,13 @@ def size_binary_fractional_kelly(
         require_decimal(
             "minimum_order_shares",
             minimum_order_shares,
+            minimum=_ZERO,
+            minimum_exclusive=True,
+        )
+    if size_step is not None:
+        require_decimal(
+            "size_step",
+            size_step,
             minimum=_ZERO,
             minimum_exclusive=True,
         )
@@ -128,7 +139,10 @@ def size_binary_fractional_kelly(
     )
     uncapped_stake = current_equity_usdc * applied_fraction
     target_stake = min(uncapped_stake, active_policy.max_stake_usdc, max_affordable_capital)
-    target_stake = target_stake.quantize(Decimal("0.0001"))
+    if size_step is not None:
+        target_stake = target_stake.quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+    else:
+        target_stake = target_stake.quantize(Decimal("0.0001"))
 
     if target_stake < active_policy.min_stake_usdc:
         return KellySizingDecision(
@@ -140,11 +154,31 @@ def size_binary_fractional_kelly(
             _ZERO,
         )
 
-    target_shares = (target_stake / all_in_cost_per_share).quantize(Decimal("0.000001"))
-    if minimum_order_shares is not None and target_shares < minimum_order_shares:
+    raw_shares = target_stake / all_in_cost_per_share
+    if size_step is not None:
+        steps = (raw_shares / size_step).to_integral_value(rounding=ROUND_DOWN)
+        target_shares = steps * size_step
+        target_stake = (target_shares * all_in_cost_per_share).quantize(
+            Decimal("0.0001"), rounding=ROUND_DOWN
+        )
+    else:
+        target_shares = raw_shares.quantize(Decimal("0.000001"))
+
+    if target_shares <= _ZERO or (
+        minimum_order_shares is not None and target_shares < minimum_order_shares
+    ):
         return KellySizingDecision(
             False,
             "KELLY_STAKE_BELOW_MIN_ORDER_SIZE",
+            full_kelly.quantize(Decimal("0.000001")),
+            applied_fraction.quantize(Decimal("0.000001")),
+            _ZERO,
+            _ZERO,
+        )
+    if target_stake < active_policy.min_stake_usdc:
+        return KellySizingDecision(
+            False,
+            "KELLY_STAKE_BELOW_MINIMUM",
             full_kelly.quantize(Decimal("0.000001")),
             applied_fraction.quantize(Decimal("0.000001")),
             _ZERO,

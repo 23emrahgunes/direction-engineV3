@@ -1,7 +1,7 @@
 """Strict translation for public Polymarket Gamma and CLOB data."""
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Final
 
@@ -207,8 +207,17 @@ def parse_fee_schedule(
     )
 
 
-_POLYMARKET_CRYPTO_DYNAMIC_RATE: Final = Decimal("0.25")
-_POLYMARKET_CRYPTO_DYNAMIC_EXPONENT: Final = Decimal("2")
+POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT: Final = datetime(2026, 11, 20, 23, 59, tzinfo=UTC)
+POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT: Final = datetime(2026, 4, 28, 11, 0, tzinfo=UTC)
+POLYMARKET_CLOB_V1_FEE_EFFECTIVE_AT: Final = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)
+_POLYMARKET_CRYPTO_V3_BTC_SHORT_RATE: Final = Decimal("0.05")
+_POLYMARKET_CRYPTO_V3_OTHER_RATE: Final = Decimal("0.01")
+_POLYMARKET_CRYPTO_V3_EXPONENT: Final = Decimal("1")
+_POLYMARKET_CRYPTO_V2_RATE: Final = Decimal("0.072")
+_POLYMARKET_CRYPTO_V2_EXPONENT: Final = Decimal("1")
+_POLYMARKET_CRYPTO_V1_RATE: Final = Decimal("0.25")
+_POLYMARKET_CRYPTO_V1_EXPONENT: Final = Decimal("2")
+_SUPPORTED_FEE_TYPES: Final = frozenset({"dynamic", "bps", "crypto", "taker_only"})
 
 
 def parse_fee_rate(
@@ -221,15 +230,24 @@ def parse_fee_rate(
     normalized_ts: datetime,
     recv_monotonic_ns: int,
     dynamic_crypto_curve: bool = False,
+    market_category: str = "crypto",
+    effective_at: datetime | None = None,
+    asset: Asset | None = None,
+    horizon: Horizon | None = None,
 ) -> FeeSchedule:
-    """Parse the current public CLOB token fee-rate payload.
+    """Parse the public CLOB token fee-rate payload with effective-date curve awareness.
 
-    The documented endpoint returns a token-scoped ``base_fee`` integer in basis
-    points.  The response does not echo the token ID, so the caller must pass
-    the requested and expected token IDs to keep lineage explicit.  When
-    explicit dynamic parameters (``rate``/``exponent`` or ``fd``) are present,
-    or when ``dynamic_crypto_curve=True`` for fee-enabled short-horizon crypto
-    markets, the schedule uses ``taker_fee_mode="dynamic"``.
+    Polymarket crypto taker fee regimes (zero maker fee):
+    - Effective 2026-11-20T23:59:00Z (V3):
+      - BTC 5m / 15m up/down markets: ``fee = shares * 0.05 * p * (1 - p)`` (``exponent=1``)
+      - All other crypto markets (ETH/SOL/XRP 5m/15m/1h and BTC 1h):
+        ``fee = shares * 0.01 * p * (1 - p)`` (``exponent=1``)
+      - Fails closed if ``asset`` or ``horizon`` is omitted when using default V3 crypto curve.
+    - 2026-04-28T11:00:00Z to 2026-11-20T23:59:00Z (V2): ``rate=0.072, exponent=1``.
+    - 2026-01-06T00:00:00Z to 2026-04-28T11:00:00Z (V1): ``rate=0.25, exponent=2``.
+
+    Fails closed on partial dynamic schemas, unknown explicit fee types/modes,
+    unsupported categories, or unexpected non-zero ``base_fee`` outside verified bounds.
     """
 
     if not token_id or token_id != token_id.strip():
@@ -240,20 +258,64 @@ def parse_fee_rate(
     base_fee = payload.get("base_fee")
     if base_fee is None:
         raise MarketDataSchemaError("fee-rate payload requires base_fee")
+    for mode_key in ("fee_type", "fee_mode"):
+        raw_mode = payload.get(mode_key)
+        if raw_mode is not None and (
+            not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _SUPPORTED_FEE_TYPES
+        ):
+            raise MarketDataSchemaError(f"unsupported Polymarket {mode_key}: {raw_mode!r}")
     taker_base_bps = _fee_rate_bps(base_fee)
     explicit_rate, explicit_exponent = _optional_dynamic_params(payload)
+    as_of = effective_at if effective_at is not None else recv_ts
+    effective_from: datetime | None = None
     if explicit_rate is not None and explicit_exponent is not None:
         rate: Decimal | None = explicit_rate
         exponent: Decimal | None = explicit_exponent
         taker_fee_mode = "dynamic"
-    elif dynamic_crypto_curve and taker_base_bps > Decimal("0"):
-        rate = _POLYMARKET_CRYPTO_DYNAMIC_RATE
-        exponent = _POLYMARKET_CRYPTO_DYNAMIC_EXPONENT
+        schedule_version = "polymarket-clob-explicit-dynamic"
+    elif taker_base_bps == Decimal("0"):
+        rate = None
+        exponent = None
+        taker_fee_mode = "bps"
+        schedule_version = "polymarket-fee-free"
+    elif dynamic_crypto_curve:
+        if market_category.strip().lower() != "crypto":
+            raise MarketDataSchemaError(
+                f"unsupported market_category for crypto dynamic fee curve: {market_category!r}"
+            )
+        if taker_base_bps > Decimal("1000"):
+            raise MarketDataSchemaError(
+                f"unexpected base_fee {taker_base_bps} outside verified Polymarket crypto range"
+            )
+        if as_of >= POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT:
+            if asset is None or horizon is None:
+                raise MarketDataSchemaError(
+                    "asset and horizon are required for Polymarket post-2026-11-20 crypto fee curve"
+                )
+            if asset is Asset.BTC and horizon in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES}:
+                rate = _POLYMARKET_CRYPTO_V3_BTC_SHORT_RATE
+                schedule_version = "polymarket-clob-v3-crypto-btc-short-2026-11-20"
+            else:
+                rate = _POLYMARKET_CRYPTO_V3_OTHER_RATE
+                schedule_version = "polymarket-clob-v3-crypto-other-2026-11-20"
+            exponent = _POLYMARKET_CRYPTO_V3_EXPONENT
+            effective_from = POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT
+        elif as_of >= POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT:
+            rate = _POLYMARKET_CRYPTO_V2_RATE
+            exponent = _POLYMARKET_CRYPTO_V2_EXPONENT
+            schedule_version = "polymarket-clob-v2-crypto-2026-04-28"
+            effective_from = POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT
+        else:
+            rate = _POLYMARKET_CRYPTO_V1_RATE
+            exponent = _POLYMARKET_CRYPTO_V1_EXPONENT
+            schedule_version = "polymarket-clob-v1-crypto-2026-01-06"
+            effective_from = POLYMARKET_CLOB_V1_FEE_EFFECTIVE_AT
         taker_fee_mode = "dynamic"
     else:
         rate = None
         exponent = None
         taker_fee_mode = "bps"
+        schedule_version = "polymarket-clob-bps"
     return FeeSchedule(
         condition_id=condition_id,
         maker_base_bps=Decimal("0"),
@@ -268,6 +330,9 @@ def parse_fee_rate(
             recv_monotonic_ns=recv_monotonic_ns,
         ),
         taker_fee_mode=taker_fee_mode,
+        schedule_version=schedule_version,
+        market_category=market_category.strip().lower() or "crypto",
+        effective_from=effective_from,
     )
 
 
@@ -276,11 +341,15 @@ def _optional_dynamic_params(payload: JsonObject) -> tuple[Decimal | None, Decim
     raw_exp = payload.get("exponent")
     if raw_rate is None and raw_exp is None:
         fd = payload.get("fd")
-        if isinstance(fd, dict):
+        if fd is not None:
+            if not isinstance(fd, dict):
+                raise MarketDataSchemaError("fee-rate fd payload must be a JSON object")
             raw_rate = fd.get("r")
             raw_exp = fd.get("e")
-    if raw_rate is None or raw_exp is None:
+    if raw_rate is None and raw_exp is None:
         return None, None
+    if raw_rate is None or raw_exp is None:
+        raise MarketDataSchemaError("fee-rate dynamic parameters are incomplete")
     try:
         rate = Decimal(str(raw_rate))
         exponent = Decimal(str(raw_exp))
