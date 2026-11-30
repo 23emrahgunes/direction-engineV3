@@ -67,16 +67,22 @@ def official_reference_from_chainlink_twap(
     source = OFFICIAL_REFERENCE_SOURCES[bucket]
     if market.settlement_source != source:
         raise ReferenceUnavailableError("market settlement source does not match Chainlink rule")
+    payload_source_ts = twap.lineage.source_ts
+    if payload_source_ts is None:
+        raise ReferenceUnavailableError("Chainlink TWAP is missing payload source_ts")
     return OfficialReference(
-        reference_id=f"official:{market.condition_id}:chainlink:{int(twap.publisher_ts.timestamp())}",
+        reference_id=(
+            f"official:{market.condition_id}:chainlink:{int(payload_source_ts.timestamp())}"
+        ),
         market_id=market.market_id,
         asset=market.asset,
         value=twap.value,
         source=source,
-        source_ts=twap.publisher_ts,
+        source_ts=payload_source_ts,
         recv_ts=recv_ts,
-        effective_ts=twap.publisher_ts,
+        effective_ts=payload_source_ts,
         is_price_to_beat=is_price_to_beat,
+        publisher_ts=twap.publisher_ts,
     )
 
 

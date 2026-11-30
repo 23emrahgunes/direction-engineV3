@@ -7,6 +7,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from direction_engine_v3.adapters.chainlink.polybolt import (
+    POLYBOLT_CHANNEL_TWAP,
+    POLYBOLT_WS_URL,
+    PolyBoltConnectionError,
+    PolyBoltCredentials,
+    PolyBoltSequenceTracker,
+    PolyBoltSessionRunner,
+    parse_polybolt_control_frame,
+    parse_polybolt_twap_frame,
+    polybolt_reconnect_decision,
+)
 from direction_engine_v3.adapters.chainlink.rtds import (
     RTDS_HEARTBEAT_SECONDS,
     RTDS_WS_URL,
@@ -61,10 +72,17 @@ class ChainlinkCollectorStatus:
     latest_twap_by_asset: Mapping[str, str]
     last_error: str | None
     per_asset: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    provider_mode: str = "rtds"
+    endpoint_url: str = RTDS_WS_URL
+    sequence_gap_count: int = 0
+    dropped_frame_count: int = 0
+    auth_fatal: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
             "connection": self.connection,
+            "provider_mode": self.provider_mode,
+            "endpoint_url": self.endpoint_url,
             "selected_topic": self.selected_topic,
             "subscription_status": self.subscription_status,
             "last_message_at": self.last_message_at.isoformat()
@@ -78,6 +96,9 @@ class ChainlinkCollectorStatus:
             "parse_success_count": self.parse_success_count,
             "parse_failure_count": self.parse_failure_count,
             "subscription_snapshot_count": self.subscription_snapshot_count,
+            "sequence_gap_count": self.sequence_gap_count,
+            "dropped_frame_count": self.dropped_frame_count,
+            "auth_fatal": self.auth_fatal,
             "history_size_by_asset": dict(self.history_size_by_asset),
             "latest_twap_by_asset": dict(self.latest_twap_by_asset),
             "last_error": self.last_error,
@@ -132,6 +153,7 @@ class _AssetCollectorState:
     parse_failure_count: int = 0
     last_message_at: datetime | None = None
     last_source_timestamp: datetime | None = None
+    last_publisher_timestamp: datetime | None = None
     latest_twap: ChainlinkTwap | None = None
     last_error: str | None = None
     filter_match_count: int = 0
@@ -143,7 +165,7 @@ class _AssetCollectorState:
 
 
 class ChainlinkTwapCollector:
-    """Persistent RTDS 60s-TWAP collector with bounded per-asset history."""
+    """Persistent Chainlink 60s-TWAP collector (PolyBolt v2 + legacy RTDS)."""
 
     def __init__(
         self,
@@ -153,14 +175,34 @@ class ChainlinkTwapCollector:
         assets: Sequence[Asset] = tuple(Asset),
         history_limit: int = 4096,
         retry_policy: RetryPolicy | None = None,
+        provider_mode: str = "auto",
+        polybolt_credentials: PolyBoltCredentials | None = None,
+        polybolt_runner: PolyBoltSessionRunner | None = None,
     ) -> None:
         if history_limit < 1:
             raise ValueError("history_limit must be positive")
+        mode = provider_mode.strip().lower()
+        if mode not in {"auto", "polybolt", "rtds"}:
+            raise ValueError("provider_mode must be 'auto', 'polybolt', or 'rtds'")
         self._transport = transport
         self._clock = clock
         self._assets = tuple(assets)
         if not self._assets or len(set(self._assets)) != len(self._assets):
             raise ValueError("assets must be a non-empty unique sequence")
+        self._polybolt_credentials = polybolt_credentials
+        if mode == "auto":
+            self._provider_mode = (
+                "polybolt"
+                if (polybolt_credentials is not None or polybolt_runner is not None)
+                else "rtds"
+            )
+        else:
+            self._provider_mode = mode
+        self._polybolt_runner = polybolt_runner
+        if self._polybolt_runner is None and self._polybolt_credentials is not None:
+            self._polybolt_runner = PolyBoltSessionRunner(credentials=self._polybolt_credentials)
+        self._seq_tracker = PolyBoltSequenceTracker()
+        self._auth_fatal = False
         self._history: dict[Asset, deque[ChainlinkTwap]] = {
             asset: deque(maxlen=history_limit) for asset in self._assets
         }
@@ -178,8 +220,11 @@ class ChainlinkTwapCollector:
         }
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Run independent bounded RTDS subscriptions until stopped."""
+        """Run official Chainlink 60s TWAP collection via PolyBolt v2 or legacy RTDS."""
 
+        if self._provider_mode == "polybolt":
+            await self._run_polybolt(stop_event)
+            return
         tasks = [
             asyncio.create_task(self._run_asset(asset, stop_event), name=f"chainlink-{asset.value}")
             for asset in self._assets
@@ -192,6 +237,166 @@ class ChainlinkTwapCollector:
                     task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run_polybolt(self, stop_event: asyncio.Event) -> None:
+        if self._polybolt_runner is None:
+            self._subscription_status = "AUTH_MISSING"
+            self._last_error = "POLYBOLT_CREDENTIALS_MISSING"
+            for state in self._asset_state.values():
+                state.subscription_status = "AUTH_MISSING"
+                state.last_error = "POLYBOLT_CREDENTIALS_MISSING"
+            return
+        attempt = 0
+        while not stop_event.is_set():
+            self._seq_tracker.reset()
+            try:
+                for state in self._asset_state.values():
+                    state.connected = True
+                    state.subscription_status = "SUBSCRIBED"
+                self._subscription_status = "SUBSCRIBED"
+                async for raw in self._polybolt_runner.stream_twap_messages(
+                    self._assets, stop_event=stop_event, window_seconds=60
+                ):
+                    if stop_event.is_set():
+                        break
+                    self.handle_polybolt_message(raw)
+                attempt = 0
+            except asyncio.CancelledError:
+                raise
+            except PolyBoltConnectionError as exc:
+                decision = polybolt_reconnect_decision(
+                    exc.close_code, error_code=exc.error_code, attempt=attempt
+                )
+                self._last_error = decision.reason
+                fatal_status = (
+                    "CONFIG_FATAL"
+                    if decision.reason.startswith("POLYBOLT_CONFIG_FATAL")
+                    else "AUTH_FATAL"
+                )
+                for state in self._asset_state.values():
+                    state.last_error = decision.reason
+                    state.subscription_status = fatal_status if decision.fatal else "ERROR"
+                    if not decision.fatal:
+                        state.reconnect_count += 1
+                if decision.fatal:
+                    self._auth_fatal = True
+                    self._subscription_status = fatal_status
+                    return
+                attempt += 1
+                if not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=decision.delay_seconds)
+                    except TimeoutError:
+                        continue
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"[:500]
+                for state in self._asset_state.values():
+                    state.last_error = self._last_error
+                    state.subscription_status = "ERROR"
+                    state.reconnect_count += 1
+                attempt += 1
+                if not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                    except TimeoutError:
+                        continue
+            finally:
+                for state in self._asset_state.values():
+                    state.connected = False
+
+    def handle_polybolt_message(self, raw: object) -> int:
+        """Parse one PolyBolt v2 JSON frame (control or price.crypto.twap data)."""
+
+        try:
+            ctrl = parse_polybolt_control_frame(raw)
+        except MarketDataSchemaError as exc:
+            self._record_parse_failure(None, exc)
+            return 0
+        if ctrl is not None:
+            if ctrl.op == "error":
+                self._last_error = f"POLYBOLT_ERROR:{ctrl.error_code}"
+                if ctrl.fatal:
+                    decision = polybolt_reconnect_decision(None, error_code=ctrl.error_code)
+                    fatal_status = (
+                        "CONFIG_FATAL"
+                        if decision.reason.startswith("POLYBOLT_CONFIG_FATAL")
+                        else "AUTH_FATAL"
+                    )
+                    self._auth_fatal = True
+                    self._subscription_status = fatal_status
+                    for state in self._asset_state.values():
+                        state.subscription_status = fatal_status
+                        state.last_error = self._last_error
+                raise PolyBoltConnectionError(
+                    ctrl.error_message or ctrl.error_code or "PolyBolt error",
+                    error_code=ctrl.error_code,
+                )
+            if ctrl.op == "subscribed":
+                self._subscription_status = "SUBSCRIBED"
+            return 0
+
+        recv_ts = self._clock.utc_now()
+        try:
+            frame = parse_polybolt_twap_frame(
+                raw,
+                window_seconds=60,
+                required_provider="chainlink",
+                recv_ts=recv_ts,
+                normalized_ts=self._clock.utc_now(),
+                recv_monotonic_ns=self._clock.monotonic_ns(),
+            )
+            self._seq_tracker.observe(seq=frame.seq, dropped=frame.dropped)
+        except MarketDataSchemaError as exc:
+            self._record_parse_failure(None, exc)
+            return 0
+
+        if frame.asset not in self._asset_state:
+            return 0
+        state = self._asset_state[frame.asset]
+        if frame.is_snapshot:
+            self._subscription_snapshot_count += 1
+            state.subscription_snapshot_count += 1
+        parsed = 0
+        for twap in frame.twaps:
+            self._record(twap)
+            state.message_count += 1
+            state.parse_success_count += 1
+            state.last_message_at = self._clock.utc_now()
+            state.last_error = None
+            state.last_returned_symbol = frame.symbol
+            state.last_frame_class = "SUBSCRIPTION_SNAPSHOT" if frame.is_snapshot else "LIVE_UPDATE"
+            state.filter_match_count += 1
+            state.last_filter_status = "FILTER_MATCH"
+            parsed += 1
+        if parsed:
+            self._message_count += parsed
+            self._parse_success_count += parsed
+            self._last_message_at = self._clock.utc_now()
+            self._last_error = None
+        return parsed
+
+    def live_stream_ready(
+        self,
+        asset: Asset,
+        *,
+        now: datetime,
+        max_age: timedelta,
+    ) -> bool:
+        """Return True only when a fresh live Chainlink TWAP sample exists (distinct from PTB)."""
+
+        require_utc("now", now)
+        if max_age <= timedelta(0):
+            raise ValueError("max_age must be positive")
+        twap = self._latest.get(asset)
+        if twap is None or twap.lineage.source_ts is None:
+            return False
+        age = now - twap.lineage.source_ts
+        pub_age = now - twap.publisher_ts
+        if age < timedelta(0) or age > max_age:
+            return False
+        if pub_age < timedelta(0) or pub_age > max_age:
+            return False
+        return twap.lineage.recv_ts <= now
 
     async def _run_asset(self, asset: Asset, stop_event: asyncio.Event) -> None:
         state = self._asset_state[asset]
@@ -279,15 +484,52 @@ class ChainlinkTwapCollector:
         *,
         boundary: datetime,
         tolerance: timedelta,
+        max_publish_lag: timedelta | None = None,
     ) -> ChainlinkTwap | None:
         require_utc("boundary", boundary)
         history = self._history.get(asset)
         if not history:
             return None
-        best = min(history, key=lambda item: abs(item.publisher_ts - boundary))
-        if abs(best.publisher_ts - boundary) > tolerance:
+        eligible: list[tuple[datetime, ChainlinkTwap]] = []
+        for item in history:
+            source_ts = item.lineage.source_ts
+            if source_ts is None:
+                continue
+            if max_publish_lag is not None:
+                pub_lag = item.publisher_ts - source_ts
+                if pub_lag < timedelta(0) or pub_lag > max_publish_lag:
+                    continue
+            if abs(source_ts - boundary) <= tolerance:
+                eligible.append((source_ts, item))
+        if not eligible:
             return None
+        _, best = min(
+            eligible,
+            key=lambda pair: (abs(pair[0] - boundary), 0 if pair[0] >= boundary else 1),
+        )
         return best
+
+    def recent_history(
+        self,
+        asset: Asset,
+        *,
+        since: datetime,
+        until: datetime,
+    ) -> tuple[ChainlinkTwap, ...]:
+        """Return bounded in-memory Chainlink 60s TWAP samples within [since, until]."""
+
+        require_utc("since", since)
+        require_utc("until", until)
+        if until < since:
+            raise ValueError("until must not precede since")
+        history = self._history.get(asset)
+        if not history:
+            return ()
+        return tuple(
+            item
+            for item in history
+            if item.lineage.source_ts is not None and since <= item.lineage.source_ts <= until
+        )
 
     def status(self) -> ChainlinkCollectorStatus:
         per_asset = {
@@ -304,6 +546,9 @@ class ChainlinkTwapCollector:
                 else None,
                 "last_source_timestamp": state.last_source_timestamp.isoformat()
                 if state.last_source_timestamp is not None
+                else None,
+                "last_publisher_timestamp": state.last_publisher_timestamp.isoformat()
+                if state.last_publisher_timestamp is not None
                 else None,
                 "history_size": len(self._history.get(asset, ())),
                 "latest_twap": str(state.latest_twap.value)
@@ -340,9 +585,10 @@ class ChainlinkTwapCollector:
             if state.last_source_timestamp is not None
         ]
         errors = [state.last_error for state in self._asset_state.values() if state.last_error]
+        is_polybolt = self._provider_mode == "polybolt"
         return ChainlinkCollectorStatus(
             connection="connected" if connected_count else "disconnected",
-            selected_topic="crypto_prices_twap_sixty",
+            selected_topic=POLYBOLT_CHANNEL_TWAP if is_polybolt else "crypto_prices_twap_sixty",
             subscription_status=aggregate_subscription,
             last_message_at=self._last_message_at,
             last_source_timestamp=max(source_timestamps) if source_timestamps else None,
@@ -359,17 +605,27 @@ class ChainlinkTwapCollector:
             },
             last_error=errors[-1] if errors else self._last_error,
             per_asset=per_asset,
+            provider_mode=self._provider_mode,
+            endpoint_url=POLYBOLT_WS_URL if is_polybolt else RTDS_WS_URL,
+            sequence_gap_count=self._seq_tracker.gap_count,
+            dropped_frame_count=self._seq_tracker.dropped_total,
+            auth_fatal=self._auth_fatal,
         )
 
     def _record(self, twap: ChainlinkTwap) -> None:
+        source_ts = twap.lineage.source_ts
+        if source_ts is None:
+            return
         latest = self._latest.get(twap.asset)
-        if latest is None or twap.publisher_ts >= latest.publisher_ts:
+        latest_source_ts = latest.lineage.source_ts if latest is not None else None
+        if latest_source_ts is None or source_ts >= latest_source_ts:
             self._latest[twap.asset] = twap
             self._asset_state[twap.asset].latest_twap = twap
-            self._asset_state[twap.asset].last_source_timestamp = twap.publisher_ts
+            self._asset_state[twap.asset].last_source_timestamp = source_ts
+            self._asset_state[twap.asset].last_publisher_timestamp = twap.publisher_ts
         history = self._history.setdefault(twap.asset, deque(maxlen=4096))
         if not history or (
-            history[-1].publisher_ts != twap.publisher_ts or history[-1].value != twap.value
+            history[-1].lineage.source_ts != source_ts or history[-1].value != twap.value
         ):
             history.append(twap)
 
@@ -512,8 +768,8 @@ class OfficialPriceToBeatService:
                 )
 
         if discovery.market.horizon is Horizon.ONE_HOUR:
-            return await self._establish_hourly(discovery, identity)
-        return self._establish_short(discovery, identity)
+            return await self._establish_hourly(discovery, identity, observed_at=observed_at)
+        return self._establish_short(discovery, identity, observed_at=observed_at)
 
     def chainlink_status(self) -> ChainlinkCollectorStatus:
         return self._chainlink.status()
@@ -521,16 +777,66 @@ class OfficialPriceToBeatService:
     def binance_hourly_status(self) -> BinanceHourlyCollectorStatus:
         return self._binance_hourly.status()
 
+    def latest_official_reference(
+        self,
+        discovery: MarketDiscovery,
+        *,
+        observed_at: datetime,
+    ) -> OfficialReference | None:
+        """Return the current live Chainlink 60s TWAP OfficialReference for 5m/15m markets."""
+
+        require_utc("observed_at", observed_at)
+        market = discovery.market
+        if market.horizon is Horizon.ONE_HOUR:
+            return None
+        twap = self._chainlink._latest.get(market.asset)
+        if twap is None:
+            return None
+        payload_source_ts = twap.lineage.source_ts
+        if payload_source_ts is None:
+            return None
+        source_age = observed_at - payload_source_ts
+        publisher_age = observed_at - twap.publisher_ts
+        publish_lag = twap.publisher_ts - payload_source_ts
+        if (
+            source_age < timedelta(0)
+            or source_age > self._policy.max_source_age
+            or publisher_age < timedelta(0)
+            or publisher_age > self._policy.max_source_age
+            or publish_lag < timedelta(0)
+            or publish_lag > self._policy.max_receive_latency
+            or twap.lineage.recv_ts > observed_at
+        ):
+            return None
+        try:
+            return official_reference_from_chainlink_twap(
+                market,
+                twap,
+                recv_ts=twap.lineage.recv_ts,
+                normalized_ts=twap.lineage.normalized_ts,
+                is_price_to_beat=False,
+            )
+        except ReferenceUnavailableError:
+            return None
+
     def _establish_short(
         self,
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         market = discovery.market
+        effective_tolerance = (
+            min(self._policy.boundary_tolerance, timedelta(seconds=15))
+            if market.horizon is Horizon.FIVE_MINUTES
+            else self._policy.boundary_tolerance
+        )
         twap = self._chainlink.opening_twap(
             market.asset,
             boundary=market.window_start,
-            tolerance=self._policy.boundary_tolerance,
+            tolerance=effective_tolerance,
+            max_publish_lag=self._policy.max_receive_latency,
         )
         if twap is None:
             return PriceToBeatResolution(
@@ -546,12 +852,14 @@ class OfficialPriceToBeatService:
             normalized_ts=twap.lineage.normalized_ts,
             is_price_to_beat=True,
         )
-        return self._establish(discovery, identity, reference)
+        return self._establish(discovery, identity, reference, observed_at=observed_at)
 
     async def _establish_hourly(
         self,
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         try:
             candle = await self._binance_hourly.fetch_candle(discovery)
@@ -572,10 +880,23 @@ class OfficialPriceToBeatService:
                 "PTB_UNAVAILABLE",
                 f"{reason}:{type(exc).__name__}",
             )
-        return self._establish(discovery, identity, reference)
+        return self._establish(discovery, identity, reference, observed_at=observed_at)
+
+    def live_stream_ready(self, asset: Asset, *, observed_at: datetime) -> bool:
+        """Return True iff the live official Chainlink stream is fresh (distinct from PTB)."""
+
+        return self._chainlink.live_stream_ready(
+            asset,
+            now=observed_at,
+            max_age=self._policy.max_source_age,
+        )
 
     def _short_unavailable_reason(self, asset: Asset) -> str:
         status = self._chainlink.status()
+        if status.auth_fatal or status.subscription_status == "AUTH_FATAL":
+            return "CHAINLINK_AUTH_FATAL"
+        if status.subscription_status == "AUTH_MISSING":
+            return "CHAINLINK_AUTH_MISSING"
         if status.message_count == 0:
             if status.last_error:
                 return "CHAINLINK_SOCKET_UNAVAILABLE"
@@ -591,8 +912,18 @@ class OfficialPriceToBeatService:
         discovery: MarketDiscovery,
         identity: PriceToBeatIdentity,
         reference: OfficialReference,
+        *,
+        observed_at: datetime,
     ) -> PriceToBeatResolution:
         try:
+            if observed_at < reference.recv_ts:
+                raise ReferenceUnavailableError("official reference recv_ts is in the future")
+            if reference.publisher_ts is not None:
+                publish_lag = reference.publisher_ts - reference.source_ts
+                if publish_lag < timedelta(0) or publish_lag > self._policy.max_receive_latency:
+                    raise ReferenceUnavailableError(
+                        "official reference payload source_ts lags publisher_ts beyond policy"
+                    )
             record = establish_price_to_beat(
                 discovery,
                 reference,

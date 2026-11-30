@@ -1,5 +1,6 @@
 """Deterministic PAPER gateway, reconciliation, cancellation, and settlement."""
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -15,7 +16,13 @@ from direction_engine_v3.domain import (
     TradingMode,
 )
 from direction_engine_v3.domain._validation import require_decimal, require_text, require_utc
-from direction_engine_v3.storage.paper import SQLitePaperRepository, StoredExecution
+from direction_engine_v3.storage.paper import (
+    PaperTradeSnapshot,
+    SQLitePaperRepository,
+    StoredExecution,
+    _verify_matching_trade_payload_economics,
+    _verify_trade_payload_against_execution_payload,
+)
 
 _ZERO = Decimal("0")
 
@@ -72,12 +79,117 @@ class PaperGateway:
         kill_switch_active: bool,
         ledger_reconciled: bool,
     ) -> PaperExecutionResult:
+        result, existing = self._prepare_execution(
+            plan,
+            evidence,
+            now=now,
+            kill_switch_active=kill_switch_active,
+            ledger_reconciled=ledger_reconciled,
+        )
+        if existing is not None:
+            return existing
+        stored = self._repository.save_once(
+            idempotency_key=plan.idempotency_key,
+            plan_id=plan.plan_id,
+            payload={"plan": asdict(plan), "result": asdict(result)},
+            recorded_at=now,
+        )
+        return _restore(stored, duplicate=False)
+
+    def execute_with_trade_snapshot(
+        self,
+        plan: ExecutionPlan,
+        evidence: tuple[PaperFillEvidence, ...],
+        *,
+        now: datetime,
+        kill_switch_active: bool,
+        ledger_reconciled: bool,
+        strategy: str,
+        asset: str,
+        horizon: str,
+        condition_id: str,
+        side: str,
+        trade_payload: Mapping[str, object],
+        observed_at: datetime,
+        decision_at: datetime | None = None,
+        submitted_at: datetime | None = None,
+        filled_at: datetime | None = None,
+    ) -> tuple[PaperExecutionResult, PaperTradeSnapshot]:
+        """Execute a PAPER plan and persist execution + trade snapshot atomically (EXTRA-2)."""
+
+        result, existing = self._prepare_execution(
+            plan,
+            evidence,
+            now=now,
+            kill_switch_active=kill_switch_active,
+            ledger_reconciled=ledger_reconciled,
+        )
+        if existing is not None:
+            _verify_matching_retry_evidence(existing, plan, evidence)
+        status = "OPEN" if result.fills else "ACKNOWLEDGED"
+        _verify_trade_payload_consistent_with_execution(
+            plan=plan,
+            result=result,
+            strategy=strategy,
+            condition_id=condition_id,
+            side=side,
+            trade_payload=trade_payload,
+            status=status,
+        )
+        if existing is not None:
+            existing_trade = self._repository.trade_by_id(plan.idempotency_key)
+            if existing_trade is not None:
+                _verify_matching_trade_snapshot(
+                    existing_trade,
+                    decision_id=plan.decision_id,
+                    strategy=strategy,
+                    asset=asset,
+                    horizon=horizon,
+                    condition_id=condition_id,
+                    side=side,
+                    trade_payload=trade_payload,
+                )
+                return existing, existing_trade
+        final_payload = dict(trade_payload)
+        final_payload["fill_status"] = "FILLED" if result.fills else "ACKNOWLEDGED"
+        stored_exec, stored_trade = self._repository.save_execution_and_trade_snapshot_once(
+            idempotency_key=plan.idempotency_key,
+            plan_id=plan.plan_id,
+            execution_payload={"plan": asdict(plan), "result": asdict(result)},
+            recorded_at=now,
+            trade_id=plan.idempotency_key,
+            decision_id=plan.decision_id,
+            strategy=strategy,
+            asset=asset,
+            horizon=horizon,
+            condition_id=condition_id,
+            side=side,
+            status=status,
+            trade_payload=final_payload,
+            observed_at=observed_at,
+            decision_at=decision_at,
+            submitted_at=submitted_at,
+            filled_at=filled_at,
+        )
+        return _restore(stored_exec, duplicate=existing is not None), stored_trade
+
+    def _prepare_execution(
+        self,
+        plan: ExecutionPlan,
+        evidence: tuple[PaperFillEvidence, ...],
+        *,
+        now: datetime,
+        kill_switch_active: bool,
+        ledger_reconciled: bool,
+    ) -> tuple[PaperExecutionResult, PaperExecutionResult | None]:
         require_utc("now", now)
         if plan.mode is not TradingMode.PAPER:
             raise ValueError("PaperGateway accepts PAPER plans only")
         existing = self._repository.get(plan.idempotency_key)
         if existing is not None:
-            return _restore(existing, duplicate=True)
+            _verify_matching_retry_plan(existing, plan)
+            restored = _restore(existing, duplicate=True)
+            return restored, restored
         if kill_switch_active or not ledger_reconciled:
             raise RuntimeError("execution-time safety gate denied PAPER plan")
         if now > plan.expires_at:
@@ -134,13 +246,7 @@ class PaperGateway:
         result = PaperExecutionResult(
             plan.plan_id, plan.idempotency_key, tuple(orders), tuple(fills), now
         )
-        stored = self._repository.save_once(
-            idempotency_key=plan.idempotency_key,
-            plan_id=plan.plan_id,
-            payload={"plan": asdict(plan), "result": asdict(result)},
-            recorded_at=now,
-        )
-        return _restore(stored, duplicate=False)
+        return result, None
 
 
 def cancel_order(order: OrderState, *, cancelled_at: datetime) -> OrderState:
@@ -263,3 +369,156 @@ def _restore_fill(value: object) -> Fill:
         datetime.fromisoformat(str(value["source_ts"])),
         datetime.fromisoformat(str(value["recv_ts"])),
     )
+
+
+def _verify_matching_retry_plan(stored: StoredExecution, plan: ExecutionPlan) -> None:
+    """Fail closed when a retry reuses an idempotency_key with a conflicting ExecutionPlan."""
+
+    if stored.plan_id != plan.plan_id:
+        raise ValueError(
+            f"conflicting retry for idempotency_key={plan.idempotency_key!r}: "
+            f"stored plan_id={stored.plan_id!r} != incoming plan_id={plan.plan_id!r}"
+        )
+    stored_plan = stored.payload.get("plan")
+    if not isinstance(stored_plan, dict):
+        return
+    if str(stored_plan.get("decision_id")) != plan.decision_id:
+        raise ValueError(
+            f"conflicting retry decision_id for idempotency_key={plan.idempotency_key!r}"
+        )
+    if str(stored_plan.get("risk_decision_id")) != plan.risk_decision_id:
+        raise ValueError(
+            f"conflicting retry risk_decision_id for idempotency_key={plan.idempotency_key!r}"
+        )
+    if str(stored_plan.get("mode")) != plan.mode.value:
+        raise ValueError(
+            f"conflicting retry mode for idempotency_key={plan.idempotency_key!r}"
+        )
+    stored_intents_raw = stored_plan.get("intents")
+    if isinstance(stored_intents_raw, list):
+        stored_sig = [
+            (
+                str(item.get("client_order_id")),
+                str(item.get("candidate_id")),
+                str(item.get("strategy")),
+                str(item.get("market_id")),
+                str(item.get("token_id")),
+                str(item.get("side")),
+                Decimal(str(item.get("quantity"))),
+                Decimal(str(item.get("limit_price"))),
+            )
+            for item in stored_intents_raw
+            if isinstance(item, dict)
+        ]
+        incoming_sig = [
+            (
+                intent.client_order_id,
+                intent.candidate_id,
+                intent.strategy.value,
+                intent.market_id,
+                intent.token_id,
+                intent.side.value,
+                intent.quantity,
+                intent.limit_price,
+            )
+            for intent in plan.intents
+        ]
+        if stored_sig != incoming_sig:
+            raise ValueError(
+                f"conflicting retry intents for idempotency_key={plan.idempotency_key!r}"
+            )
+
+
+def _verify_matching_retry_evidence(
+    restored: PaperExecutionResult,
+    plan: ExecutionPlan,
+    evidence: tuple[PaperFillEvidence, ...],
+) -> None:
+    """Fail closed when retry fill evidence conflicts with the stored execution result."""
+
+    by_id = {item.client_order_id: item for item in evidence}
+    if len(by_id) != len(evidence):
+        raise ValueError("fill evidence client IDs must be unique")
+    expected_ids = {intent.client_order_id for intent in plan.intents}
+    if set(by_id) != expected_ids:
+        raise ValueError(
+            f"conflicting retry fill evidence client IDs for "
+            f"idempotency_key={plan.idempotency_key!r}"
+        )
+    fills_by_cid = {fill.client_order_id: fill for fill in restored.fills}
+    for order in restored.orders:
+        item = by_id[order.client_order_id]
+        if item.filled_quantity != order.filled_quantity:
+            raise ValueError(
+                f"conflicting retry fill evidence quantity for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        if item.average_price != order.average_fill_price:
+            raise ValueError(
+                f"conflicting retry fill evidence price for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        stored_fill = fills_by_cid.get(order.client_order_id)
+        if stored_fill is not None and item.fee != stored_fill.fee:
+            raise ValueError(
+                f"conflicting retry fill evidence fee for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        if stored_fill is None and item.filled_quantity != _ZERO:
+            raise ValueError(
+                f"conflicting retry fill evidence fill status for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+
+
+def _verify_trade_payload_consistent_with_execution(
+    *,
+    plan: ExecutionPlan,
+    result: PaperExecutionResult,
+    strategy: str,
+    condition_id: str,
+    side: str,
+    trade_payload: Mapping[str, object],
+    status: str | None = None,
+) -> None:
+    _verify_trade_payload_against_execution_payload(
+        {"plan": asdict(plan), "result": asdict(result)},
+        strategy=strategy,
+        condition_id=condition_id,
+        side=side,
+        trade_payload=trade_payload,
+        idempotency_key=plan.idempotency_key,
+        status=status,
+    )
+
+
+def _verify_matching_trade_snapshot(
+    existing_trade: PaperTradeSnapshot,
+    *,
+    decision_id: str,
+    strategy: str,
+    asset: str,
+    horizon: str,
+    condition_id: str,
+    side: str,
+    trade_payload: Mapping[str, object] | None = None,
+) -> None:
+    expected = (decision_id, strategy, asset, horizon, condition_id, side)
+    actual = (
+        existing_trade.decision_id,
+        existing_trade.strategy,
+        existing_trade.asset,
+        existing_trade.horizon,
+        existing_trade.condition_id,
+        existing_trade.side,
+    )
+    if actual != expected:
+        raise ValueError(
+            f"conflicting retry trade metadata for trade_id={existing_trade.trade_id!r}"
+        )
+    if trade_payload is not None:
+        _verify_matching_trade_payload_economics(
+            existing_trade.payload,
+            trade_payload,
+            trade_id=existing_trade.trade_id,
+        )

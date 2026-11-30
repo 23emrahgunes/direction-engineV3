@@ -30,6 +30,8 @@ class DirectionalPolicy:
     minimum_signal_stability: Decimal
     maximum_flip_rate: Decimal
     max_forecast_age: timedelta
+    target_checkpoint_seconds: Decimal | None = None
+    checkpoint_tolerance_seconds: Decimal | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -41,6 +43,27 @@ class DirectionalPolicy:
             require_decimal(name, value, minimum=_ZERO, maximum=_ONE)
         if self.max_forecast_age <= timedelta(0):
             raise ValueError("max_forecast_age must be positive")
+        if (self.target_checkpoint_seconds is None) != (
+            self.checkpoint_tolerance_seconds is None
+        ):
+            raise ValueError(
+                "target_checkpoint_seconds and checkpoint_tolerance_seconds "
+                "must both be set or None"
+            )
+        if self.target_checkpoint_seconds is not None:
+            require_decimal(
+                "target_checkpoint_seconds",
+                self.target_checkpoint_seconds,
+                minimum=_ZERO,
+                minimum_exclusive=True,
+            )
+        if self.checkpoint_tolerance_seconds is not None:
+            require_decimal(
+                "checkpoint_tolerance_seconds",
+                self.checkpoint_tolerance_seconds,
+                minimum=_ZERO,
+                minimum_exclusive=True,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +116,13 @@ def assess_directional_edge(
     require_utc("observed_at", observed_at)
     if observed_at < market.window_start or observed_at >= market.window_end:
         return _abstain(market, observed_at, "MARKET_NOT_ACTIVE")
+    if (
+        policy.target_checkpoint_seconds is not None
+        and policy.checkpoint_tolerance_seconds is not None
+    ):
+        actual_tte = Decimal(str((market.window_end - observed_at).total_seconds()))
+        if abs(actual_tte - policy.target_checkpoint_seconds) > policy.checkpoint_tolerance_seconds:
+            return _abstain(market, observed_at, "CHECKPOINT_WINDOW_MISMATCH")
     if price_to_beat is None:
         return _abstain(market, observed_at, "OFFICIAL_PTB_UNAVAILABLE")
     if features is None:
@@ -114,17 +144,47 @@ def assess_directional_edge(
         return _abstain(market, observed_at, "SIGNAL_UNSTABLE")
     if flip_rate > policy.maximum_flip_rate:
         return _abstain(market, observed_at, "FLIP_RATE_TOO_HIGH")
-    if forecast.p_up == forecast.p_down:
-        return _abstain(market, observed_at, "NO_DIRECTIONAL_SIDE")
-    side = OutcomeSide.UP if forecast.p_up > forecast.p_down else OutcomeSide.DOWN
-    probability = forecast.p_up if side is OutcomeSide.UP else forecast.p_down
-    pricing = up_pricing if side is OutcomeSide.UP else down_pricing
-    if pricing is None or pricing.fill_fraction != _ONE or pricing.all_in_cost_per_share is None:
-        return _abstain(market, observed_at, "EXECUTABLE_PRICE_UNAVAILABLE")
     token_by_side = {token.outcome: token.token_id for token in market.tokens}
-    if pricing.condition_id != market.condition_id or pricing.token_id != token_by_side[side]:
-        return _abstain(market, observed_at, "EXECUTABLE_PRICE_IDENTITY_MISMATCH")
-    net_edge = probability - pricing.all_in_cost_per_share - policy.uncertainty_buffer
+    sides: tuple[tuple[OutcomeSide, Decimal, DepthSimulation | None], ...] = (
+        (OutcomeSide.UP, forecast.p_up, up_pricing),
+        (OutcomeSide.DOWN, forecast.p_down, down_pricing),
+    )
+    executable_candidates: list[tuple[OutcomeSide, Decimal, DepthSimulation, Decimal]] = []
+    for candidate_side, side_prob, side_pricing in sides:
+        if side_pricing is None:
+            continue
+        if (
+            side_pricing.condition_id != market.condition_id
+            or side_pricing.token_id != token_by_side[candidate_side]
+        ):
+            return _abstain(market, observed_at, "EXECUTABLE_PRICE_IDENTITY_MISMATCH")
+        if (
+            side_pricing.fill_fraction == _ONE
+            and side_pricing.all_in_cost_per_share is not None
+        ):
+            side_edge = side_prob - side_pricing.all_in_cost_per_share - policy.uncertainty_buffer
+            executable_candidates.append((candidate_side, side_prob, side_pricing, side_edge))
+
+    if not executable_candidates:
+        return _abstain(market, observed_at, "EXECUTABLE_PRICE_UNAVAILABLE")
+
+    if len(executable_candidates) == 2:
+        up_entry, down_entry = executable_candidates[0], executable_candidates[1]
+        if up_entry[3] > down_entry[3]:
+            chosen = up_entry
+        elif down_entry[3] > up_entry[3]:
+            chosen = down_entry
+        elif forecast.p_up > forecast.p_down:
+            chosen = up_entry
+        elif forecast.p_down > forecast.p_up:
+            chosen = down_entry
+        else:
+            return _abstain(market, observed_at, "NO_DIRECTIONAL_SIDE")
+    else:
+        chosen = executable_candidates[0]
+
+    side, probability, pricing, net_edge = chosen
+    assert pricing.all_in_cost_per_share is not None
     if net_edge < policy.minimum_net_edge:
         return DirectionalAssessment(
             DecisionAction.ABSTAIN,
@@ -423,10 +483,22 @@ def _pricing_audit(
     )
     counterfactual_net_edge = None if raw_edge is None else raw_edge - policy.uncertainty_buffer
     token_by_side = {token.outcome: token.token_id for token in market.tokens}
+    up_net_edge = (
+        None
+        if forecast is None or up_pricing is None or up_pricing.all_in_cost_per_share is None
+        else forecast.p_up - up_pricing.all_in_cost_per_share - policy.uncertainty_buffer
+    )
+    down_net_edge = (
+        None
+        if forecast is None or down_pricing is None or down_pricing.all_in_cost_per_share is None
+        else forecast.p_down - down_pricing.all_in_cost_per_share - policy.uncertainty_buffer
+    )
     return {
         "counterfactual_pricing_available": up_pricing is not None or down_pricing is not None,
         "up_all_in_cost": _pricing_cost(up_pricing),
         "down_all_in_cost": _pricing_cost(down_pricing),
+        "up_net_edge": None if up_net_edge is None else str(up_net_edge),
+        "down_net_edge": None if down_net_edge is None else str(down_net_edge),
         "up_fill_fraction": _pricing_attr(up_pricing, "fill_fraction"),
         "down_fill_fraction": _pricing_attr(down_pricing, "fill_fraction"),
         "up_filled_quantity": _pricing_attr(up_pricing, "filled_quantity"),
@@ -435,6 +507,9 @@ def _pricing_audit(
         "selected_token_id": None
         if assessment.selected_side is None
         else token_by_side[assessment.selected_side],
+        "underdog_selected": (
+            selected_probability is not None and selected_probability < Decimal("0.50")
+        ),
         "raw_edge": None if raw_edge is None else str(raw_edge),
         "uncertainty_buffer": str(policy.uncertainty_buffer),
         "counterfactual_net_edge": (

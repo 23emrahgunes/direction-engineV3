@@ -16,6 +16,7 @@ from direction_engine_v3.config import (
     SUPPORTED_HORIZONS,
 )
 from direction_engine_v3.domain import Asset, Horizon
+from direction_engine_v3.evaluation import run_5m_burn_in_audit
 from direction_engine_v3.market_data import SUPPORTED_MARKET_BUCKETS
 from direction_engine_v3.models import default_directional_governance_status
 from direction_engine_v3.observability import (
@@ -150,6 +151,14 @@ def runtime_data_dir() -> Path:
     return Path(os.environ.get("RUNTIME_DATA_DIR", "runtime/data"))
 
 
+def runtime_model_artifact_dir() -> Path:
+    """Return project runtime model artifact directory; import-safe and credential-free."""
+
+    import os
+
+    return Path(os.environ.get("RUNTIME_MODEL_ARTIFACT_DIR", "runtime/model_artifacts"))
+
+
 def build_paper_summary() -> dict[str, object]:
     repository = _paper_repository()
     return repository.summary()
@@ -157,21 +166,54 @@ def build_paper_summary() -> dict[str, object]:
 
 def build_model_governance_status() -> dict[str, object]:
     status = default_directional_governance_status()
-    corpus_path = runtime_data_dir() / "directional_corpus.sqlite3"
+    data_dir = runtime_data_dir()
+    artifact_dir = runtime_model_artifact_dir()
+    corpus_path = data_dir / "directional_corpus.sqlite3"
     if not corpus_path.exists():
         status["dataset_quality"] = {
             "status": "DIRECTIONAL_CHECKPOINT_DATASET_NOT_INITIALIZED",
             "reason": "directional_corpus.sqlite3 not found",
         }
-        return status
+    else:
+        try:
+            status["dataset_quality"] = SQLiteDirectionalCorpusRepository(
+                corpus_path
+            ).checkpoint_quality_report()
+        except Exception as exc:
+            status["dataset_quality"] = {
+                "status": "DIRECTIONAL_CHECKPOINT_DATASET_UNAVAILABLE",
+                "reason": type(exc).__name__,
+            }
     try:
-        status["dataset_quality"] = SQLiteDirectionalCorpusRepository(
-            corpus_path
-        ).checkpoint_quality_report()
+        burn_in = run_5m_burn_in_audit(data_dir=data_dir, artifact_dir=artifact_dir)
+        status["five_minute_v2_registry"] = burn_in.as_dict()
+        # Surface live verified v2/promotion state on matching 5m buckets without breaking defaults
+        raw_buckets = status.get("buckets")
+        if isinstance(raw_buckets, list):
+            for entry in raw_buckets:
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("horizon") != Horizon.FIVE_MINUTES.value
+                ):
+                    continue
+                asset_key = str(entry.get("asset", ""))
+                asset_report = burn_in.assets.get(asset_key)
+                if asset_report is None or asset_report.artifact_status == "MISSING":
+                    continue
+                entry["model_version"] = asset_report.model_id
+                entry["model_governance_state"] = asset_report.governance_state
+                entry["execution_permission"] = asset_report.execution_permission
+                entry["promotion_id"] = asset_report.promotion_id
+                entry["governance_rejection_reason"] = (
+                    None
+                    if asset_report.paper_execution_allowed
+                    else asset_report.promotion_reason
+                )
     except Exception as exc:
-        status["dataset_quality"] = {
-            "status": "DIRECTIONAL_CHECKPOINT_DATASET_UNAVAILABLE",
+        status["five_minute_v2_registry"] = {
+            "status": "FIVE_MIN_BURN_IN_UNAVAILABLE",
             "reason": type(exc).__name__,
+            "real_order_submission": False,
         }
     return status
 
@@ -697,7 +739,46 @@ def build_paper_reconciliation() -> dict[str, object]:
 
 def build_paper_performance(*, strategy: str = "DIRECTIONAL_EDGE") -> dict[str, object]:
     repository = _paper_repository()
-    return repository.performance(strategy=strategy)
+    performance = repository.performance(strategy=strategy)
+    if strategy == "DIRECTIONAL_EDGE":
+        try:
+            burn_in = run_5m_burn_in_audit(
+                data_dir=runtime_data_dir(),
+                artifact_dir=runtime_model_artifact_dir(),
+            )
+            underdog_trades = sum(item.underdog_trade_count for item in burn_in.assets.values())
+            underdog_pnl = sum(item.underdog_realized_pnl for item in burn_in.assets.values())
+            kelly_values = [
+                item.mean_kelly_applied_fraction
+                for item in burn_in.assets.values()
+                if item.mean_kelly_applied_fraction is not None
+            ]
+            performance["five_minute_burn_in_metrics"] = {
+                "overall_verdict": burn_in.overall_verdict,
+                "ready_assets": list(burn_in.ready_assets),
+                "underdog_trade_count": underdog_trades,
+                "underdog_realized_pnl_usdc": round(underdog_pnl, 6),
+                "mean_kelly_applied_fraction": (
+                    round(sum(kelly_values) / len(kelly_values), 6) if kelly_values else None
+                ),
+                "per_asset_5m": {
+                    key: {
+                        "verdict": item.verdict,
+                        "settled_trade_count": item.settled_trade_count,
+                        "win_rate": item.win_rate,
+                        "underdog_trade_count": item.underdog_trade_count,
+                        "underdog_realized_pnl": item.underdog_realized_pnl,
+                        "realized_pnl_usdc": item.realized_pnl_usdc,
+                        "roi": item.roi,
+                        "mean_kelly_applied_fraction": item.mean_kelly_applied_fraction,
+                        "brier_skill_vs_clob": item.brier_skill_vs_clob,
+                    }
+                    for key, item in burn_in.assets.items()
+                },
+            }
+        except Exception:
+            performance["five_minute_burn_in_metrics"] = None
+    return performance
 
 
 def list_paper_trades(
@@ -920,6 +1001,11 @@ def build_directional_runtime_status() -> dict[str, object]:
                 "feature_error": pipeline_payload.get("feature_error"),
                 "model_state": payload.get("model_state", "TRAINING_CORPUS_REQUIRED"),
                 "model_version": payload.get("model_version"),
+                "model_artifact_checksum": payload.get("model_artifact_checksum"),
+                "model_family": payload.get("model_family"),
+                "model_governance_state": payload.get("model_governance_state"),
+                "execution_permission": payload.get("execution_permission"),
+                "promotion_id": payload.get("promotion_id"),
                 "training_report": payload.get("training_report", {}),
                 "calibration_state": payload.get("calibration_state", "CALIBRATION_NOT_READY"),
                 "calibration_version": payload.get("calibration_version"),
@@ -934,6 +1020,14 @@ def build_directional_runtime_status() -> dict[str, object]:
                 "selected_side": payload.get("selected_side"),
                 "executable_cost": payload.get("executable_cost"),
                 "net_edge": payload.get("net_edge"),
+                "up_net_edge": audit_pricing.get("up_net_edge"),
+                "down_net_edge": audit_pricing.get("down_net_edge"),
+                "underdog_selected": audit_pricing.get(
+                    "underdog_selected",
+                    _execution_field(payload, "underdog_selected"),
+                ),
+                "kelly_applied_fraction": _execution_field(payload, "kelly_applied_fraction"),
+                "kelly_target_stake_usdc": _execution_field(payload, "kelly_target_stake_usdc"),
                 "directional_execution": payload.get("directional_execution", {}),
                 "decision_audit": decision_audit,
                 "audit_version": decision_audit.get("version"),

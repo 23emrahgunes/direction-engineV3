@@ -10,6 +10,9 @@ PAPER_ARCHIVE_DIR="$PROJECT_DIR/runtime/archive"
 DEPLOY_RESULT="$DEPLOY_STATE_DIR/github-paper-deploy-result.json"
 STAGE="start"
 DEPLOY_STARTED_AT="$(date -u +%FT%TZ)"
+PREVIOUS_SHA=""
+PRE_DEPLOY_BACKUP_DIR=""
+PRE_DEPLOY_BACKUP_MANIFEST=""
 ORPHAN_SHADOW_DAEMON_COUNT=0
 ORPHAN_SHADOW_DAEMON_CLEANED=0
 ORPHAN_SHADOW_DAEMON_KILLED=0
@@ -67,6 +70,8 @@ require_safe_environment() {
     exit 11
   fi
   mkdir -p "$DEPLOY_STATE_DIR"
+  PREVIOUS_SHA="$(run_ubuntu "git rev-parse HEAD")"
+  log "PRE_DEPLOY_SHA previous_sha=$PREVIOUS_SHA expected_sha=$EXPECTED_SHA"
 }
 
 cleanup_legacy_deploy_state() {
@@ -165,6 +170,117 @@ ensure_runtime_writable_by_service_user() {
   find "$data_dir" -maxdepth 1 -type f \
     \( -name '*.sqlite3' -o -name '*.sqlite3-journal' -o -name '*.sqlite3-wal' -o -name '*.sqlite3-shm' \) \
     -exec chown ubuntu:ubuntu {} +
+}
+
+backup_runtime_databases_before_start() {
+  STAGE="pre-deploy-backup"
+  local backup_stamp prev_short
+  backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  prev_short="${PREVIOUS_SHA:0:12}"
+  if [ -z "$prev_short" ]; then
+    prev_short="unknown"
+  fi
+  PRE_DEPLOY_BACKUP_DIR="$PAPER_ARCHIVE_DIR/pre_deploy_${backup_stamp}_${prev_short}"
+  PRE_DEPLOY_BACKUP_MANIFEST="$PRE_DEPLOY_BACKUP_DIR/manifest.json"
+  install -d -o ubuntu -g ubuntu "$PRE_DEPLOY_BACKUP_DIR"
+  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' - '$PROJECT_DIR/runtime/data' '$PRE_DEPLOY_BACKUP_DIR' '$PREVIOUS_SHA' '$EXPECTED_SHA'" <<'PY'
+import hashlib
+import json
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+data_dir_raw, backup_dir_raw, previous_sha, expected_sha = sys.argv[1:]
+data_dir = Path(data_dir_raw)
+backup_dir = Path(backup_dir_raw)
+manifest_path = backup_dir / "manifest.json"
+
+db_paths = sorted(p for p in data_dir.glob("*.sqlite3") if p.is_file()) if data_dir.exists() else []
+files = []
+pre_deploy_ledger_counts = {}
+
+for src_path in db_paths:
+    dst_path = backup_dir / src_path.name
+    src_conn = sqlite3.connect(str(src_path), timeout=5.0)
+    try:
+        dst_conn = sqlite3.connect(str(dst_path))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+    verify_conn = sqlite3.connect(str(dst_path))
+    try:
+        integrity_rows = verify_conn.execute("PRAGMA integrity_check;").fetchall()
+        integrity_ok = integrity_rows == [("ok",)]
+        integrity_value = "ok" if integrity_ok else "; ".join(str(r[0]) for r in integrity_rows)
+        if not integrity_ok:
+            print(
+                json.dumps(
+                    {
+                        "status": "PRE_DEPLOY_BACKUP_INTEGRITY_FAILED",
+                        "file": src_path.name,
+                        "integrity_check": integrity_value,
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(26)
+
+        table_rows = verify_conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        table_counts = {}
+        for (table_name,) in table_rows:
+            quoted = '"' + str(table_name).replace('"', '""') + '"'
+            cnt = verify_conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()
+            table_counts[str(table_name)] = int(cnt[0] or 0) if cnt else 0
+        pre_deploy_ledger_counts[src_path.name] = table_counts
+    finally:
+        verify_conn.close()
+
+    digest = hashlib.sha256()
+    with dst_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    files.append(
+        {
+            "name": src_path.name,
+            "bytes": dst_path.stat().st_size,
+            "sha256": digest.hexdigest(),
+            "integrity_check": "ok",
+        }
+    )
+
+manifest = {
+    "created_at": datetime.now(timezone.utc).isoformat(),
+    "previous_sha": previous_sha,
+    "expected_sha": expected_sha,
+    "backup_dir": str(backup_dir),
+    "integrity_all_ok": True,
+    "file_count": len(files),
+    "files": files,
+    "pre_deploy_ledger_counts": pre_deploy_ledger_counts,
+}
+manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+print(
+    "PRE_DEPLOY_BACKUP_VERIFIED "
+    + json.dumps(
+        {
+            "backup_dir": str(backup_dir),
+            "previous_sha": previous_sha,
+            "file_count": len(files),
+            "files": [f["name"] for f in files],
+            "integrity_all_ok": True,
+        },
+        sort_keys=True,
+    )
+)
+PY
 }
 
 stop_project_runtime_units() {
@@ -698,11 +814,43 @@ write_result() {
   local cycle_ts_before="$5" cycle_ts_after="$6"
   local smoke_started_at="$7" settlement_before="$8" settlement_after="$9"
   local settlement_ts_before="${10}" settlement_ts_after="${11}" runtime_health_status="${12}"
-  local shadow_main_pid shadow_invocation_id
+  local shadow_main_pid shadow_invocation_id deployed_sha_live
   shadow_main_pid="$(systemctl show -p MainPID --value direction-engine-v3-shadow.service 2>/dev/null || true)"
   shadow_invocation_id="$(systemctl show -p InvocationID --value direction-engine-v3-shadow.service 2>/dev/null || true)"
-  "$PY" - "$DEPLOY_RESULT" "$EXPECTED_SHA" "$restarts_before" "$restarts_after" "$cycles_before" "$cycles_after" "$cycle_ts_before" "$cycle_ts_after" "$smoke_started_at" "$settlement_before" "$settlement_after" "$settlement_ts_before" "$settlement_ts_after" "$runtime_health_status" "$ORPHAN_SHADOW_DAEMON_COUNT" "$ORPHAN_SHADOW_DAEMON_CLEANED" "$ORPHAN_SHADOW_DAEMON_KILLED" "$shadow_main_pid" "$shadow_invocation_id" <<'PY'
+  deployed_sha_live="$(run_ubuntu "git rev-parse HEAD")"
+  if [ "$deployed_sha_live" != "$EXPECTED_SHA" ]; then
+    echo "Live HEAD SHA mismatch before writing result: live=$deployed_sha_live expected=$EXPECTED_SHA" >&2
+    exit 12
+  fi
+  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' - '$PROJECT_DIR/runtime/data' '/tmp/direction-engine-v3-post-deploy-ledger.json'" <<'PY'
 import json
+import sqlite3
+import sys
+from pathlib import Path
+
+data_dir = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+counts: dict[str, dict[str, int]] = {}
+if data_dir.exists():
+    for db_path in sorted(p for p in data_dir.glob('*.sqlite3') if p.is_file()):
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0)
+        try:
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            table_counts: dict[str, int] = {}
+            for (table_name,) in tables:
+                quoted = '"' + str(table_name).replace('"', '""') + '"'
+                row = conn.execute(f'SELECT COUNT(*) FROM {quoted}').fetchone()
+                table_counts[str(table_name)] = int(row[0] or 0) if row else 0
+            counts[db_path.name] = table_counts
+        finally:
+            conn.close()
+out_path.write_text(json.dumps(counts, indent=2, sort_keys=True), encoding='utf-8')
+PY
+  "$PY" - "$DEPLOY_RESULT" "$EXPECTED_SHA" "$PREVIOUS_SHA" "$deployed_sha_live" "$PRE_DEPLOY_BACKUP_MANIFEST" "$restarts_before" "$restarts_after" "$cycles_before" "$cycles_after" "$cycle_ts_before" "$cycle_ts_after" "$smoke_started_at" "$settlement_before" "$settlement_after" "$settlement_ts_before" "$settlement_ts_after" "$runtime_health_status" "$ORPHAN_SHADOW_DAEMON_COUNT" "$ORPHAN_SHADOW_DAEMON_CLEANED" "$ORPHAN_SHADOW_DAEMON_KILLED" "$shadow_main_pid" "$shadow_invocation_id" <<'PY'
+import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -710,6 +858,9 @@ from pathlib import Path
 (
     path,
     expected_sha,
+    previous_sha,
+    deployed_sha_live,
+    backup_manifest_path,
     rb,
     ra,
     cb,
@@ -729,14 +880,80 @@ from pathlib import Path
     shadow_invocation_id,
 ) = sys.argv[1:]
 
-def read_json(path: str) -> object:
+def read_json(json_path: str) -> object:
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
+        return json.loads(Path(json_path).read_text(encoding='utf-8'))
     except Exception as exc:  # noqa: BLE001
         return {'read_error': type(exc).__name__}
 
+def collect_service_units() -> dict[str, dict[str, str]]:
+    units = (
+        'direction-engine-v3-shadow.service',
+        'direction-engine-v3-dashboard.service',
+        'direction-engine-v3-shadow-report.service',
+        'direction-engine-v3-shadow-report.timer',
+    )
+    states: dict[str, dict[str, str]] = {}
+    for unit in units:
+        completed = subprocess.run(
+            [
+                'systemctl',
+                'show',
+                '-p',
+                'ActiveState',
+                '-p',
+                'SubState',
+                '-p',
+                'MainPID',
+                '-p',
+                'NRestarts',
+                unit,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        parsed: dict[str, str] = {}
+        for line in completed.stdout.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                parsed[k] = v
+        states[unit] = parsed
+    return states
+
+def collect_systemd_safety_env() -> dict[str, dict[str, str]]:
+    service_units = (
+        'direction-engine-v3-shadow.service',
+        'direction-engine-v3-dashboard.service',
+        'direction-engine-v3-shadow-report.service',
+    )
+    keys = ('APP_MODE', 'LIVE_TRADING_ENABLED', 'LIVE_AUTO_ARM')
+    observed: dict[str, dict[str, str]] = {}
+    for unit in service_units:
+        unit_path = Path('/etc/systemd/system') / unit
+        env_map: dict[str, str] = {}
+        if unit_path.exists():
+            for line in unit_path.read_text(encoding='utf-8').splitlines():
+                stripped = line.strip()
+                if stripped.startswith('Environment='):
+                    kv = stripped[len('Environment='):]
+                    if '=' in kv:
+                        k, v = kv.split('=', 1)
+                        if k in keys:
+                            env_map[k] = v
+        if (
+            env_map.get('APP_MODE') != 'PAPER'
+            or env_map.get('LIVE_TRADING_ENABLED') != 'false'
+            or env_map.get('LIVE_AUTO_ARM') != 'false'
+        ):
+            raise SystemExit(f'Systemd safety env violation in {unit}: {env_map!r}')
+        observed[unit] = env_map
+    return observed
+
 directional = read_json('/tmp/direction-engine-v3-directional.json')
 chainlink_gate = read_json('/tmp/direction-engine-v3-chainlink-gate.json')
+pre_deploy_backup = read_json(backup_manifest_path) if backup_manifest_path else {}
+post_deploy_ledger_counts = read_json('/tmp/direction-engine-v3-post-deploy-ledger.json')
 endpoint_names = ('root', 'dashboard', 'paper-summary', 'directional', 'shadow')
 endpoints = {
     name: read_json(f'/tmp/direction-engine-v3-endpoint-{name}.json')
@@ -761,11 +978,19 @@ chainlink_gate_status = (
     if isinstance(chainlink_gate, dict)
     else 'CHAINLINK_RUNTIME_BLOCKED'
 )
+service_units = collect_service_units()
+systemd_safety_env = collect_systemd_safety_env()
 result = {
     'generated_at': datetime.now(timezone.utc).isoformat(),
     'status': 'DEPLOY_ACCEPTED',
     'runtime_health_status': runtime_health_status,
+    'previous_sha': previous_sha,
     'deployed_sha': expected_sha,
+    'deployed_sha_live': deployed_sha_live,
+    'pre_deploy_backup': pre_deploy_backup,
+    'post_deploy_ledger_counts': post_deploy_ledger_counts,
+    'service_units': service_units,
+    'systemd_safety_env': systemd_safety_env,
     'smoke_started_at': smoke_started_at,
     'app_mode': 'PAPER',
     'live_trading_enabled': False,
@@ -810,6 +1035,7 @@ main() {
   stop_project_runtime_units
   cleanup_orphan_shadow_daemons
   ensure_runtime_writable_by_service_user
+  backup_runtime_databases_before_start
   install_project_units
   start_shadow_and_wait_ready
   start_dashboard_and_report

@@ -299,6 +299,39 @@ def test_deploy_repairs_runtime_sqlite_ownership_without_resetting_paper() -> No
     assert 'reset_paper_run.py' not in source
 
 
+def test_deploy_captures_previous_sha_takes_consistent_sqlite_backup_and_emits_evidence() -> None:
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    assert 'PREVIOUS_SHA="$(run_ubuntu "git rev-parse HEAD")"' in source
+    assert 'PRE_DEPLOY_SHA previous_sha=$PREVIOUS_SHA expected_sha=$EXPECTED_SHA' in source
+    assert "backup_runtime_databases_before_start()" in source
+    assert "src_conn.backup(dst_conn)" in source
+    assert 'verify_conn.execute("PRAGMA integrity_check;")' in source
+    assert "PRE_DEPLOY_BACKUP_INTEGRITY_FAILED" in source
+    assert "raise SystemExit(26)" in source
+    assert "PRE_DEPLOY_BACKUP_VERIFIED" in source
+    assert "'previous_sha': previous_sha" in source
+    assert "'deployed_sha_live': deployed_sha_live" in source
+    assert "'pre_deploy_backup': pre_deploy_backup" in source
+    assert "'post_deploy_ledger_counts': post_deploy_ledger_counts" in source
+    assert "'service_units': service_units" in source
+    assert "'systemd_safety_env': systemd_safety_env" in source
+    assert "env_map.get('APP_MODE') != 'PAPER'" in source
+    assert "env_map.get('LIVE_TRADING_ENABLED') != 'false'" in source
+    assert "env_map.get('LIVE_AUTO_ARM') != 'false'" in source
+
+    main_block = source[source.index("main() {") :]
+    assert main_block.index("ensure_runtime_writable_by_service_user") < main_block.index(
+        "backup_runtime_databases_before_start"
+    )
+    assert main_block.index("backup_runtime_databases_before_start") < main_block.index(
+        "install_project_units"
+    )
+    assert source.index('PREVIOUS_SHA="$(run_ubuntu "git rev-parse HEAD")"') < source.index(
+        "checkout_exact_sha()"
+    )
+
+
 def test_iam_trust_policy_restricts_repo_branch_and_audience() -> None:
     policy = json.loads(TRUST_POLICY.read_text(encoding="utf-8"))
     statement = policy["Statement"][0]

@@ -106,6 +106,7 @@ class OfficialReference:
     recv_ts: datetime
     effective_ts: datetime
     is_price_to_beat: bool
+    publisher_ts: datetime | None = None
     kind: ReferenceKind = field(default=ReferenceKind.OFFICIAL, init=False)
 
     def __post_init__(self) -> None:
@@ -121,6 +122,8 @@ class OfficialReference:
         )
         if not isinstance(self.is_price_to_beat, bool):
             raise TypeError("is_price_to_beat must be a bool")
+        if self.publisher_ts is not None:
+            require_utc("publisher_ts", self.publisher_ts)
 
 
 @dataclass(frozen=True, slots=True)

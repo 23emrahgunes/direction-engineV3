@@ -1,12 +1,19 @@
 """PAPER-only Directional model loading and research baseline forecasts."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from math import exp, log
+from math import exp, isfinite, log, sqrt
+from pathlib import Path
 
 from direction_engine_v3.domain import Asset, FeatureVector, Horizon, ProbabilityForecast
 from direction_engine_v3.market_data import SUPPORTED_MARKET_BUCKETS, MarketBucket
+from direction_engine_v3.models.artifact_v2 import (
+    FiveMinRuntimeArtifact,
+    discover_5m_artifacts,
+)
 from direction_engine_v3.models.calibration import (
     CalibrationBin,
     ReliabilityCalibrator,
@@ -26,6 +33,7 @@ _ONE = Decimal("1")
 _HALF = Decimal("0.5")
 _MIN_PROBABILITY = Decimal("0.01")
 _MAX_PROBABILITY = Decimal("0.99")
+_NEAR_ZERO = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +47,9 @@ class PaperBucketTrainingReport:
     model_version: str | None = None
     calibration_version: str | None = None
     rejection_reasons: tuple[str, ...] = ()
+    artifact_checksum: str | None = None
+    model_family: str | None = None
+    artifact_source: str = "CORPUS_FALLBACK"
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -51,6 +62,9 @@ class PaperBucketTrainingReport:
             "model_version": self.model_version,
             "calibration_version": self.calibration_version,
             "rejection_reasons": list(self.rejection_reasons),
+            "artifact_checksum": self.artifact_checksum,
+            "model_family": self.model_family,
+            "artifact_source": self.artifact_source,
             "live_ready": False,
         }
 
@@ -73,16 +87,80 @@ def load_paper_registry_from_corpus(
     *,
     minimum_samples: int = 100,
     max_records_per_bucket: int | None = None,
+    artifact_dir: Path | None = None,
 ) -> PaperRegistryLoadResult:
-    """Build exact-bucket PAPER models from labeled official-outcome corpus records."""
+    """Build exact-bucket PAPER models, preferring verified v2 5m artifacts over corpus fallback."""
 
     if minimum_samples < 1:
         raise ValueError("minimum_samples must be positive")
     if max_records_per_bucket is not None and max_records_per_bucket < minimum_samples:
         raise ValueError("max_records_per_bucket must be at least minimum_samples")
+
+    loaded_v2: dict[MarketBucket, FiveMinRuntimeArtifact] = {}
+    rejected_v2: dict[MarketBucket, str] = {}
+    if artifact_dir is not None:
+        loaded_v2, rejected_v2 = discover_5m_artifacts(artifact_dir)
+
     states: list[BucketModelState] = []
     reports: list[PaperBucketTrainingReport] = []
     for bucket in SUPPORTED_MARKET_BUCKETS:
+        if bucket in rejected_v2:
+            rejection = rejected_v2[bucket]
+            readiness = CalibrationReadiness(
+                bucket.asset,
+                bucket.horizon,
+                "REJECTED",
+                0,
+                False,
+            )
+            states.append(BucketModelState(bucket, readiness))
+            reports.append(
+                PaperBucketTrainingReport(
+                    bucket.asset,
+                    bucket.horizon,
+                    0,
+                    minimum_samples,
+                    "REJECTED",
+                    rejection,
+                    rejection_reasons=(rejection,),
+                    artifact_source="FIVE_MIN_V2_ARTIFACT",
+                )
+            )
+            continue
+
+        if bucket in loaded_v2:
+            v2_artifact = loaded_v2[bucket]
+            readiness = CalibrationReadiness(
+                bucket.asset,
+                bucket.horizon,
+                v2_artifact.calibration_version,
+                v2_artifact.sample_count,
+                True,
+            )
+            states.append(
+                BucketModelState(
+                    bucket=bucket,
+                    readiness=readiness,
+                    v2_artifact=v2_artifact,
+                )
+            )
+            reports.append(
+                PaperBucketTrainingReport(
+                    asset=bucket.asset,
+                    horizon=bucket.horizon,
+                    current_count=v2_artifact.sample_count,
+                    required_count=minimum_samples,
+                    state="SHADOW_CANDIDATE",
+                    reason="FIVE_MIN_V2_ARTIFACT_READY",
+                    model_version=v2_artifact.model_id,
+                    calibration_version=v2_artifact.calibration_version,
+                    artifact_checksum=v2_artifact.artifact_checksum,
+                    model_family=v2_artifact.model_family,
+                    artifact_source="FIVE_MIN_V2_ARTIFACT",
+                )
+            )
+            continue
+
         records = (
             ()
             if repository is None
@@ -156,6 +234,8 @@ def load_paper_registry_from_corpus(
                 "PAPER_BUCKET_CHALLENGER_READY",
                 artifact.model_version,
                 calibrator.calibration_version,
+                model_family="L2_LOGISTIC_STANDARDIZED",
+                artifact_source="CORPUS_FALLBACK",
             )
         )
     return PaperRegistryLoadResult(TwelveBucketRegistry(tuple(states)), tuple(reports))
@@ -208,13 +288,15 @@ def _fit_l2_logistic_bucket(
     bucket: MarketBucket,
     records: tuple[DirectionalTrainingRecord, ...],
 ) -> tuple[LogisticArtifact, ReliabilityCalibrator]:
-    first = records[0]
+    ordered = tuple(sorted(records, key=lambda item: (item.observed_at, item.condition_id)))
+    first = ordered[0]
     feature_names, feature_set_version = _feature_schema(first)
     rows = tuple(
-        _feature_row(record, feature_names, feature_set_version) for record in records
+        _feature_row(record, feature_names, feature_set_version) for record in ordered
     )
-    observed_up = sum(1 for item in records if item.outcome_up)
-    observed_down = len(records) - observed_up
+    labels = tuple(record.outcome_up for record in ordered)
+    observed_up = sum(1 for label in labels if label)
+    observed_down = len(labels) - observed_up
     if observed_up == 0 or observed_down == 0:
         raise ValueError("DEGENERATE_MODEL_SINGLE_CLASS")
     if all(
@@ -222,12 +304,35 @@ def _fit_l2_logistic_bucket(
         for index in range(len(feature_names))
     ):
         raise ValueError("DEGENERATE_MODEL_NEAR_ZERO_VARIANCE")
-    coefficients, intercept = _fit_l2_coefficients(
-        rows,
-        tuple(record.outcome_up for record in records),
+
+    # Chronological 80/20 split for out-of-sample reliability calibration when sample allows
+    split_idx = int(len(ordered) * 0.8)
+    use_oos_split = (
+        len(ordered) >= 20
+        and split_idx >= 10
+        and len(ordered) - split_idx >= 4
+        and _has_both_classes(labels[:split_idx])
+        and _has_both_classes(labels[split_idx:])
+        and any(
+            len({row[idx] for row in rows[:split_idx]}) > 1
+            for idx in range(len(feature_names))
+        )
     )
-    base_rate = Decimal(observed_up) / Decimal(len(records))
-    base_rate = _clamp(base_rate, _MIN_PROBABILITY, _MAX_PROBABILITY)
+    if use_oos_split:
+        train_rows = rows[:split_idx]
+        train_labels = labels[:split_idx]
+        cal_rows = rows[split_idx:]
+        cal_labels = labels[split_idx:]
+    else:
+        train_rows = rows
+        train_labels = labels
+        cal_rows = rows
+        cal_labels = labels
+
+    coefficients, intercept = _fit_l2_coefficients(train_rows, train_labels)
+    raw_cal_probs = tuple(_predict_raw_float(row, coefficients, intercept) for row in cal_rows)
+    bins = _build_monotonic_reliability_bins(raw_cal_probs, cal_labels)
+
     artifact = LogisticArtifact(
         model_version=f"{PAPER_TRAINED_MODEL_VERSION_PREFIX}:{bucket.asset.value}:{bucket.horizon.value}",
         feature_set_version=feature_set_version,
@@ -236,7 +341,7 @@ def _fit_l2_logistic_bucket(
         intercept=intercept,
         schema_hash=feature_schema_hash(feature_names),
     )
-    latest_observed_at = max(item.observed_at for item in records)
+    latest_observed_at = max(item.observed_at for item in ordered)
     calibrator = ReliabilityCalibrator(
         asset=bucket.asset,
         horizon=bucket.horizon,
@@ -244,7 +349,7 @@ def _fit_l2_logistic_bucket(
             f"{PAPER_TRAINED_CALIBRATION_VERSION_PREFIX}:"
             f"{bucket.asset.value}:{bucket.horizon.value}"
         ),
-        bins=(CalibrationBin(_ZERO, _ONE, base_rate, len(records)),),
+        bins=bins,
         trained_through=latest_observed_at,
     )
     return artifact, calibrator
@@ -287,7 +392,10 @@ def _feature_row(
     for item in features:
         if not isinstance(item, dict) or item.get("value") is None:
             raise ValueError("MODEL_ARTIFACT_INVALID")
-        values.append(float(Decimal(str(item["value"]))))
+        numeric = float(Decimal(str(item["value"])))
+        if not isfinite(numeric):
+            raise ValueError("MODEL_ARTIFACT_INVALID")
+        values.append(numeric)
     return tuple(values)
 
 
@@ -295,37 +403,168 @@ def _fit_l2_coefficients(
     rows: tuple[tuple[float, ...], ...],
     labels: tuple[bool, ...],
     *,
-    iterations: int = 300,
-    learning_rate: float = 0.05,
-    l2_penalty: float = 0.01,
+    iterations: int = 400,
+    learning_rate: float = 0.1,
+    l2_penalty: float = 0.05,
 ) -> tuple[tuple[Decimal, ...], Decimal]:
+    """Fit L2 logistic regression on standardized features and fold scaling back into raw space."""
+
     width = len(rows[0])
-    coefficients = [0.0] * width
-    positive_rate = sum(1 for label in labels if label) / len(labels)
-    intercept = log(positive_rate / (1.0 - positive_rate))
+    n_rows = len(rows)
+    means: list[float] = []
+    stds: list[float] = []
+    for col in range(width):
+        col_vals = [row[col] for row in rows]
+        mean = sum(col_vals) / n_rows
+        variance = sum((val - mean) ** 2 for val in col_vals) / n_rows
+        std = sqrt(variance)
+        means.append(mean)
+        stds.append(std)
+
+    scaled_rows = tuple(
+        tuple(
+            0.0 if stds[col] <= _NEAR_ZERO else (row[col] - means[col]) / stds[col]
+            for col in range(width)
+        )
+        for row in rows
+    )
+
+    std_coefficients = [0.0] * width
+    positive_rate = min(0.99, max(0.01, sum(1 for label in labels if label) / n_rows))
+    std_intercept = log(positive_rate / (1.0 - positive_rate))
+    inv_n = 1.0 / n_rows
     for _ in range(iterations):
         gradients = [0.0] * width
         intercept_gradient = 0.0
-        for row, label in zip(rows, labels, strict=True):
-            score = intercept + sum(
+        for row, label in zip(scaled_rows, labels, strict=True):
+            score = std_intercept + sum(
                 coefficient * value
-                for coefficient, value in zip(coefficients, row, strict=True)
+                for coefficient, value in zip(std_coefficients, row, strict=True)
             )
             probability = 1.0 / (1.0 + exp(-max(-40.0, min(40.0, score))))
             error = probability - float(label)
             intercept_gradient += error
             for index, value in enumerate(row):
-                gradients[index] += error * value
-        scale = 1.0 / len(rows)
-        intercept -= learning_rate * intercept_gradient * scale
+                if stds[index] > _NEAR_ZERO:
+                    gradients[index] += error * value
+        std_intercept -= learning_rate * intercept_gradient * inv_n
         for index in range(width):
-            coefficients[index] -= learning_rate * (
-                gradients[index] * scale + l2_penalty * coefficients[index]
-            )
+            if stds[index] > _NEAR_ZERO:
+                std_coefficients[index] -= learning_rate * (
+                    gradients[index] * inv_n + l2_penalty * std_coefficients[index]
+                )
+
+    # Fold z-score standardization analytically back into raw feature coordinates
+    raw_coefficients: list[float] = []
+    raw_intercept = std_intercept
+    for index in range(width):
+        if stds[index] <= _NEAR_ZERO:
+            raw_coefficients.append(0.0)
+        else:
+            raw_coef = std_coefficients[index] / stds[index]
+            raw_coefficients.append(raw_coef)
+            raw_intercept -= raw_coef * means[index]
+
     return (
-        tuple(Decimal(str(coefficient)) for coefficient in coefficients),
-        Decimal(str(intercept)),
+        tuple(Decimal(f"{coefficient:.10f}") for coefficient in raw_coefficients),
+        Decimal(f"{raw_intercept:.10f}"),
     )
+
+
+def _predict_raw_float(
+    row: tuple[float, ...],
+    coefficients: tuple[Decimal, ...],
+    intercept: Decimal,
+) -> float:
+    score = float(intercept) + sum(
+        float(coef) * val for coef, val in zip(coefficients, row, strict=True)
+    )
+    return 1.0 / (1.0 + exp(-max(-40.0, min(40.0, score))))
+
+
+def _build_monotonic_reliability_bins(
+    raw_probs: tuple[float, ...],
+    labels: tuple[bool, ...],
+) -> tuple[CalibrationBin, ...]:
+    """Build multi-bin contiguous equal-mass reliability bins with Laplace + PAVA smoothing."""
+
+    pairs = sorted(zip(raw_probs, labels, strict=True), key=lambda item: item[0])
+    total = len(pairs)
+    target_bins = min(5, max(2, total // 8))
+    chunks: list[list[tuple[float, bool]]] = []
+    for idx in range(target_bins):
+        start = (idx * total) // target_bins
+        end = ((idx + 1) * total) // target_bins
+        if end > start:
+            chunks.append(pairs[start:end])
+
+    # Derive strictly increasing split boundaries inside (0, 1) without splitting tied raw probs
+    boundaries: list[Decimal] = [_ZERO]
+    merged_chunks: list[list[tuple[float, bool]]] = []
+    for chunk in chunks:
+        if not merged_chunks:
+            merged_chunks.append(list(chunk))
+            continue
+        prev_max = merged_chunks[-1][-1][0]
+        curr_min = chunk[0][0]
+        if curr_min <= prev_max + 1e-9:
+            merged_chunks[-1].extend(chunk)
+        else:
+            midpoint = Decimal(f"{0.5 * (prev_max + curr_min):.8f}")
+            if boundaries[-1] < midpoint < _ONE:
+                boundaries.append(midpoint)
+                merged_chunks.append(list(chunk))
+            else:
+                merged_chunks[-1].extend(chunk)
+    boundaries.append(_ONE)
+
+    # Laplace-smoothed empirical rates per bin, then PAVA monotonic projection
+    raw_rates = [
+        (sum(1 for _, outcome in chunk if outcome) + 1.0) / (len(chunk) + 2.0)
+        for chunk in merged_chunks
+    ]
+    weights = [len(chunk) for chunk in merged_chunks]
+    monotonic_rates = _pava_non_decreasing(raw_rates, weights)
+
+    bins: list[CalibrationBin] = []
+    for idx, chunk in enumerate(merged_chunks):
+        cal_p = _clamp(
+            Decimal(f"{monotonic_rates[idx]:.6f}"),
+            _MIN_PROBABILITY,
+            _MAX_PROBABILITY,
+        )
+        bins.append(
+            CalibrationBin(
+                lower=boundaries[idx],
+                upper=boundaries[idx + 1],
+                calibrated_p_up=cal_p,
+                sample_count=len(chunk),
+            )
+        )
+    return tuple(bins)
+
+
+def _pava_non_decreasing(values: list[float], weights: list[int]) -> list[float]:
+    blocks: list[tuple[float, int, int]] = []  # (weighted_sum, weight_sum, count_of_bins)
+    for val, weight in zip(values, weights, strict=True):
+        blocks.append((val * weight, weight, 1))
+        while len(blocks) >= 2:
+            prev_sum, prev_w, prev_c = blocks[-2]
+            curr_sum, curr_w, curr_c = blocks[-1]
+            if prev_sum / prev_w <= curr_sum / curr_w:
+                break
+            blocks.pop()
+            blocks[-1] = (prev_sum + curr_sum, prev_w + curr_w, prev_c + curr_c)
+    result: list[float] = []
+    for total_sum, total_w, count in blocks:
+        avg = total_sum / total_w
+        result.extend([avg] * count)
+    return result
+
+
+def _has_both_classes(labels: tuple[bool, ...]) -> bool:
+    ups = sum(1 for item in labels if item)
+    return 0 < ups < len(labels)
 
 
 def _clamp(value: Decimal, lower: Decimal, upper: Decimal) -> Decimal:

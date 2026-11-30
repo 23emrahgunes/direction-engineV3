@@ -25,6 +25,7 @@ class DataSource(StrEnum):
     POLYMARKET_CLOB = "POLYMARKET_CLOB"
     POLYMARKET_GAMMA = "POLYMARKET_GAMMA"
     CHAINLINK_RTDS = "CHAINLINK_RTDS"
+    CHAINLINK_POLYBOLT = "CHAINLINK_POLYBOLT"
 
 
 class SettlementMethod(StrEnum):
@@ -148,6 +149,9 @@ class FeeSchedule:
     exponent: Decimal | None
     lineage: EventLineage
     taker_fee_mode: str = "dynamic"
+    schedule_version: str = "polymarket-fee-schedule-explicit"
+    market_category: str = "crypto"
+    effective_from: datetime | None = None
 
     def __post_init__(self) -> None:
         require_text("condition_id", self.condition_id)
@@ -159,6 +163,10 @@ class FeeSchedule:
             require_decimal("exponent", self.exponent, minimum=_ZERO)
         if self.taker_fee_mode not in {"dynamic", "bps"}:
             raise ValueError("taker_fee_mode must be dynamic or bps")
+        require_text("schedule_version", self.schedule_version)
+        require_text("market_category", self.market_category)
+        if self.effective_from is not None:
+            require_utc("effective_from", self.effective_from)
         if not isinstance(self.lineage, EventLineage):
             raise TypeError("lineage must be EventLineage")
 

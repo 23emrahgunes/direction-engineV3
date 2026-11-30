@@ -562,7 +562,10 @@ def _write_condition(
                 **(
                     {}
                     if executable_cost is None
-                    else {"selected_side_executable_cost": executable_cost}
+                    else {
+                        "selected_side_executable_cost": executable_cost,
+                        "fill_fraction": 1.0,
+                    }
                 ),
                 "feature_vector": {
                     "feature_set_version": feature_schema_version,

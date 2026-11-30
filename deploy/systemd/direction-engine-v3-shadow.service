@@ -15,10 +15,11 @@ Environment=LIVE_AUTO_ARM=false
 Environment=RUNTIME_DATA_DIR=/home/ubuntu/direction-engine-v3/runtime/data
 Environment=RUNTIME_LOG_DIR=/home/ubuntu/direction-engine-v3/runtime/logs
 Environment=RUNTIME_REPORT_DIR=/home/ubuntu/direction-engine-v3/runtime/reports
+Environment=RUNTIME_MODEL_ARTIFACT_DIR=/home/ubuntu/direction-engine-v3/runtime/model_artifacts
 Environment=AWS_USER_ID=605618941421
 Environment=AWS_ACCOUNT=605618941421
 Environment=AWS_ARN=arn:aws:iam::605618941421:root
-ExecStart=/home/ubuntu/direction-engine-v3/.venv/bin/python -m direction_engine_v3.shadow.daemon --aws-user-id ${AWS_USER_ID} --aws-account ${AWS_ACCOUNT} --aws-arn ${AWS_ARN} --poll-seconds 30
+ExecStart=/home/ubuntu/direction-engine-v3/.venv/bin/python -m direction_engine_v3.shadow.daemon --aws-user-id ${AWS_USER_ID} --aws-account ${AWS_ACCOUNT} --aws-arn ${AWS_ARN} --poll-seconds 5
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true
