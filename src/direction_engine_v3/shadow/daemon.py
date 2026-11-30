@@ -2072,12 +2072,14 @@ class ShadowDaemon:
         )
         execution_quantity = pricing.filled_quantity
         kelly_payload: dict[str, object] = {}
+        kelly_active = False
+        current_equity = brake.paper_current_equity or Decimal(PAPER_INITIAL_EQUITY_USDC)
         if (
             assessment.selected_probability is not None
             and pricing.all_in_cost_per_share is not None
             and pricing.filled_quantity > Decimal("0")
         ):
-            current_equity = brake.paper_current_equity or Decimal(PAPER_INITIAL_EQUITY_USDC)
+            kelly_active = True
             kelly = size_binary_fractional_kelly(
                 selected_probability=assessment.selected_probability,
                 uncertainty_buffer=uncertainty_buffer,
@@ -2214,13 +2216,78 @@ class ShadowDaemon:
                 abstains,
             )
 
-        # If walking deeper book levels pushed all-in cost above max_budget_usdc, step down once.
+        # F06 / Round-3: Converge depth-walked re-pricing with fractional Kelly budget so
+        # final_required_capital <= effective_budget_usdc (min(max_budget_usdc, kelly target))
+        # and persisted kelly_payload reflects the actual executed all-in cost per share.
         final_required_capital = final_pricing.all_in_cost_per_share * execution_quantity
-        if final_required_capital > max_budget_usdc and max_budget_usdc > Decimal("0"):
+        effective_budget_usdc = max_budget_usdc
+        budget_reprice_steps = 0
+        max_reprice_steps = 6
+        while True:
+            kelly_target_shares: Decimal | None = None
+            if kelly_active and assessment.selected_probability is not None:
+                kelly_recheck = size_binary_fractional_kelly(
+                    selected_probability=assessment.selected_probability,
+                    uncertainty_buffer=uncertainty_buffer,
+                    all_in_cost_per_share=final_pricing.all_in_cost_per_share,
+                    current_equity_usdc=current_equity,
+                    max_affordable_capital=max_budget_usdc,
+                    policy=_KELLY_SIZING_POLICY,
+                    minimum_order_shares=min_order_shares,
+                    size_step=size_step,
+                )
+                kelly_payload = kelly_recheck.as_dict()
+                if not kelly_recheck.approved:
+                    abstains = self._record_abstain(
+                        state,
+                        cycle_id=cycle_id,
+                        strategy=StrategyKind.DIRECTIONAL_EDGE,
+                        reason=kelly_recheck.reason,
+                        payload={
+                            "candidate_id": candidate.candidate_id,
+                            "final_shares": str(execution_quantity),
+                            "final_all_in_cost": str(final_pricing.all_in_cost_per_share),
+                            "max_budget_usdc": str(max_budget_usdc),
+                            "budget_reprice_steps": budget_reprice_steps,
+                            "label": _PAPER_LABEL,
+                            **reduced_stake_payload,
+                            **kelly_payload,
+                        },
+                    )
+                    return (
+                        False,
+                        {
+                            "router_status": kelly_recheck.reason,
+                            "risk_approved": False,
+                            "risk_reasons": [kelly_recheck.reason],
+                            **reduced_stake_payload,
+                            **kelly_payload,
+                        },
+                        abstains,
+                    )
+                effective_budget_usdc = min(max_budget_usdc, kelly_recheck.target_stake_usdc)
+                kelly_target_shares = kelly_recheck.target_shares
+
+            exceeds_budget = (
+                effective_budget_usdc > Decimal("0")
+                and final_required_capital > effective_budget_usdc
+            )
+            exceeds_kelly_shares = (
+                kelly_target_shares is not None and execution_quantity > kelly_target_shares
+            )
+            if not (exceeds_budget or exceeds_kelly_shares):
+                break
+            if budget_reprice_steps >= max_reprice_steps:
+                break
+            budget_reprice_steps += 1
             shrunk_steps = (
-                (max_budget_usdc / final_pricing.all_in_cost_per_share) / size_step
+                (effective_budget_usdc / final_pricing.all_in_cost_per_share) / size_step
             ).to_integral_value(rounding=ROUND_DOWN)
             shrunk_qty = shrunk_steps * size_step
+            if kelly_target_shares is not None:
+                shrunk_qty = min(shrunk_qty, kelly_target_shares)
+            if shrunk_qty >= execution_quantity:
+                shrunk_qty = execution_quantity - size_step
             if shrunk_qty < min_order_shares:
                 abstains = self._record_abstain(
                     state,
@@ -2231,6 +2298,9 @@ class ShadowDaemon:
                         "candidate_id": candidate.candidate_id,
                         "shrunk_shares": str(shrunk_qty),
                         "minimum_order_shares": str(min_order_shares),
+                        "max_budget_usdc": str(max_budget_usdc),
+                        "effective_budget_usdc": str(effective_budget_usdc),
+                        "budget_reprice_steps": budget_reprice_steps,
                         "label": _PAPER_LABEL,
                         **reduced_stake_payload,
                         **kelly_payload,
@@ -2264,6 +2334,36 @@ class ShadowDaemon:
                 )
                 return False, {"router_status": "INSUFFICIENT_DEPTH_FOR_FINAL_SIZE"}, abstains
             final_required_capital = final_pricing.all_in_cost_per_share * execution_quantity
+
+        if effective_budget_usdc > Decimal("0") and final_required_capital > effective_budget_usdc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="KELLY_BUDGET_EXCEEDED_AFTER_REPRICE",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "final_shares": str(execution_quantity),
+                    "final_required_capital_usdc": str(final_required_capital),
+                    "max_budget_usdc": str(max_budget_usdc),
+                    "effective_budget_usdc": str(effective_budget_usdc),
+                    "budget_reprice_steps": budget_reprice_steps,
+                    "label": _PAPER_LABEL,
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+            )
+            return (
+                False,
+                {
+                    "router_status": "KELLY_BUDGET_EXCEEDED_AFTER_REPRICE",
+                    "risk_approved": False,
+                    "risk_reasons": ["KELLY_BUDGET_EXCEEDED_AFTER_REPRICE"],
+                    **reduced_stake_payload,
+                    **kelly_payload,
+                },
+                abstains,
+            )
 
         pricing = final_pricing
         assert pricing.all_in_cost_per_share is not None
@@ -2316,6 +2416,9 @@ class ShadowDaemon:
             "size_step": str(size_step),
             "final_shares": str(execution_quantity),
             "final_all_in_cost": str(pricing.all_in_cost_per_share),
+            "final_required_capital_usdc": str(final_required_capital),
+            "max_budget_usdc": str(max_budget_usdc),
+            "budget_reprice_steps": budget_reprice_steps,
             "final_net_edge": str(final_net_edge),
             "underdog_selected": (
                 assessment.selected_probability is not None

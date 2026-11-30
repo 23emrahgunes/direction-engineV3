@@ -215,3 +215,81 @@ def test_reset_script_repairs_paper_db_ownership_for_systemd_service_user():
     assert "os.chown(target, uid, gid)" in source
     assert "paper.sqlite3-journal" not in source
     assert "paper_path.with_name(f\"{paper_path.name}-journal\")" in source
+
+
+def test_reset_script_skips_chown_for_non_root_even_when_ubuntu_user_exists(
+    tmp_path, monkeypatch
+):
+    """Simulate GitHub Actions ubuntu-latest runner (euid != 0, ubuntu exists in /etc/passwd)."""
+    import grp
+    import os
+    import pwd
+    from types import SimpleNamespace
+
+    data_dir = tmp_path / "runtime" / "data"
+    data_dir.mkdir(parents=True)
+    reset = _load_reset_module()
+
+    chown_calls: list[tuple[Path, int, int]] = []
+
+    def fail_if_chown_called(path, uid, gid):
+        chown_calls.append((Path(path), uid, gid))
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=1000))
+    monkeypatch.setattr(grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=1000))
+    monkeypatch.setattr(os, "chown", fail_if_chown_called)
+
+    exit_code = reset.main(
+        ["--confirm-paper-reset", "--initial-equity", "40.00", "--data-dir", str(data_dir)]
+    )
+    assert exit_code == 0
+    assert chown_calls == []
+    assert (data_dir / "paper.sqlite3").exists()
+
+
+def test_reset_script_chowns_existing_targets_when_run_as_root(tmp_path, monkeypatch):
+    import grp
+    import os
+    import pwd
+    from types import SimpleNamespace
+
+    data_dir = tmp_path / "runtime" / "data"
+    data_dir.mkdir(parents=True)
+    paper_path = data_dir / "paper.sqlite3"
+    paper_path.write_bytes(b"db")
+    wal_path = data_dir / "paper.sqlite3-wal"
+    wal_path.write_bytes(b"wal")
+
+    reset = _load_reset_module()
+    chown_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: SimpleNamespace(pw_uid=1000))
+    monkeypatch.setattr(grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=1000))
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chown_calls.append((Path(p), u, g)))
+
+    reset._ensure_paper_db_owned_by_service_user(paper_path)
+    assert chown_calls == [
+        (data_dir, 1000, 1000),
+        (paper_path, 1000, 1000),
+        (wal_path, 1000, 1000),
+    ]
+
+
+def test_reset_script_refuses_manage_systemd_as_non_root(tmp_path, monkeypatch):
+    import os
+
+    reset = _load_reset_module()
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    with pytest.raises(SystemExit, match="root privileges"):
+        reset.main(
+            [
+                "--confirm-paper-reset",
+                "--initial-equity",
+                "40.00",
+                "--data-dir",
+                str(tmp_path),
+                "--manage-systemd",
+            ]
+        )

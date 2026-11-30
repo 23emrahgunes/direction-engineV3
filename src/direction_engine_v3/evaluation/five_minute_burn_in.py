@@ -40,6 +40,7 @@ class FiveMinBurnInPolicy:
     minimum_burn_in_trades: int = 20
     maximum_drawdown_usdc: float = 6.0
     maximum_realized_brier: float = 0.25
+    minimum_burn_in_unique_conditions: int | None = None
 
     def __post_init__(self) -> None:
         if self.minimum_labeled_conditions < 1:
@@ -48,10 +49,23 @@ class FiveMinBurnInPolicy:
             raise ValueError("minimum_pricing_coverage must be in [0, 1]")
         if self.minimum_burn_in_trades < 1:
             raise ValueError("minimum_burn_in_trades must be positive")
+        if (
+            self.minimum_burn_in_unique_conditions is not None
+            and self.minimum_burn_in_unique_conditions < 1
+        ):
+            raise ValueError("minimum_burn_in_unique_conditions must be positive")
         if self.maximum_drawdown_usdc <= 0.0:
             raise ValueError("maximum_drawdown_usdc must be positive")
         if not (0.0 < self.maximum_realized_brier <= 1.0):
             raise ValueError("maximum_realized_brier must be in (0, 1]")
+
+    @property
+    def effective_minimum_burn_in_unique_conditions(self) -> int:
+        return (
+            self.minimum_burn_in_trades
+            if self.minimum_burn_in_unique_conditions is None
+            else self.minimum_burn_in_unique_conditions
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +118,13 @@ class FiveMinBurnInAssetReport:
     # Gates
     gate_table: tuple[dict[str, str], ...]
     failed_gates: tuple[str, ...]
-    # F03/F04 attribution & probability coverage audit fields
+    # F03/F04 attribution, independent condition count, run scope & probability coverage
     excluded_trade_count: int = 0
     excluded_trade_reasons: dict[str, int] | None = None
     probability_sample_count: int = 0
+    settled_unique_condition_count: int = 0
+    evaluated_paper_run_ids: tuple[str, ...] = ()
+    mixed_paper_runs: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -144,9 +161,12 @@ class FiveMinBurnInAssetReport:
             },
             "burn_in": {
                 "settled_trade_count": self.settled_trade_count,
+                "settled_unique_condition_count": self.settled_unique_condition_count,
                 "open_trade_count": self.open_trade_count,
                 "excluded_trade_count": self.excluded_trade_count,
                 "excluded_trade_reasons": dict(self.excluded_trade_reasons or {}),
+                "evaluated_paper_run_ids": list(self.evaluated_paper_run_ids),
+                "mixed_paper_runs": self.mixed_paper_runs,
                 "probability_sample_count": self.probability_sample_count,
                 "win_count": self.win_count,
                 "loss_count": self.loss_count,
@@ -184,6 +204,8 @@ class FiveMinBurnInReport:
     assets: dict[str, FiveMinBurnInAssetReport]
     policy: FiveMinBurnInPolicy
     insufficient_evidence_assets: tuple[str, ...] = ()
+    evaluated_paper_run_ids: tuple[str, ...] = ()
+    mixed_paper_runs: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -198,10 +220,15 @@ class FiveMinBurnInReport:
             "insufficient_evidence_assets": list(self.insufficient_evidence_assets),
             "accumulating_assets": list(self.accumulating_assets),
             "no_go_assets": list(self.no_go_assets),
+            "evaluated_paper_run_ids": list(self.evaluated_paper_run_ids),
+            "mixed_paper_runs": self.mixed_paper_runs,
             "policy": {
                 "minimum_labeled_conditions": self.policy.minimum_labeled_conditions,
                 "minimum_pricing_coverage": self.policy.minimum_pricing_coverage,
                 "minimum_burn_in_trades": self.policy.minimum_burn_in_trades,
+                "minimum_burn_in_unique_conditions": (
+                    self.policy.effective_minimum_burn_in_unique_conditions
+                ),
                 "maximum_drawdown_usdc": self.policy.maximum_drawdown_usdc,
                 "maximum_realized_brier": self.policy.maximum_realized_brier,
             },
@@ -281,6 +308,11 @@ def run_5m_burn_in_audit(
     else:
         overall = "INSUFFICIENT_EVIDENCE"
 
+    all_run_ids: set[str] = set()
+    for item in asset_reports.values():
+        all_run_ids.update(item.evaluated_paper_run_ids)
+    sorted_all_runs = tuple(sorted(all_run_ids))
+
     return FiveMinBurnInReport(
         schema_version=FIVE_MIN_BURN_IN_SCHEMA_VERSION,
         generated_at=generated_at,
@@ -291,6 +323,8 @@ def run_5m_burn_in_audit(
         assets=asset_reports,
         policy=active_policy,
         insufficient_evidence_assets=tuple(insufficient),
+        evaluated_paper_run_ids=sorted_all_runs,
+        mixed_paper_runs=len(sorted_all_runs) > 1,
     )
 
 
@@ -303,14 +337,16 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
         f"- Ready (`GO_PAPER_CANDIDATE`): `{list(report.ready_assets)}`",
         f"- Insufficient Evidence: `{list(report.insufficient_evidence_assets)}`",
         f"- No-Go: `{list(report.no_go_assets)}`",
+        f"- Evaluated Paper Run Scope: `{list(report.evaluated_paper_run_ids)}` "
+        f"(mixed_runs=`{report.mixed_paper_runs}`)",
         f"- Safety: `APP_MODE={APP_MODE}`, `LIVE_TRADING_ENABLED={LIVE_TRADING_ENABLED}`, "
         f"`real_order_submission=False`",
         "",
         "## 4-Asset 5m Summary Matrix",
         "",
         "| Asset | Verdict | Labeled | Pricing Cov | Artifact | Skill vs CLOB | "
-        "Permission | Settled (Excl) | WinRate | Underdogs | Mean Kelly | PnL (USDC) | "
-        "ROI | MaxDD | Realized Brier |",
+        "Permission | Settled Trades / Uniq Cond (Excl) | WinRate | Underdogs | Mean Kelly | "
+        "PnL (USDC) | ROI | MaxDD | Realized Brier |",
         "|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for asset in Asset:
@@ -320,7 +356,8 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
             f"{item.pricing_coverage:.1%} | {item.artifact_status} "
             f"({item.offline_go_verdict or 'NA'}) | {_fmt_opt(item.brier_skill_vs_clob)} | "
             f"{item.execution_permission} | "
-            f"{item.settled_trade_count} ({item.excluded_trade_count}) | "
+            f"{item.settled_trade_count} / {item.settled_unique_condition_count} "
+            f"({item.excluded_trade_count}) | "
             f"{_fmt_pct(item.win_rate)} | {item.underdog_trade_count} | "
             f"{_fmt_opt(item.mean_kelly_applied_fraction)} | {item.realized_pnl_usdc:+.4f} | "
             f"{_fmt_pct(item.roi)} | {item.max_drawdown_usdc:.4f} | "
@@ -337,6 +374,10 @@ def render_5m_burn_in_markdown(report: FiveMinBurnInReport) -> str:
                 f"Checksum: `{item.artifact_checksum}`",
                 f"- Governance: `{item.governance_state}` / `{item.execution_permission}` "
                 f"(`{item.promotion_reason}`)",
+                f"- Run Scope: `{list(item.evaluated_paper_run_ids)}` "
+                f"(mixed_runs=`{item.mixed_paper_runs}`) | "
+                f"Independent Settled Conditions: `{item.settled_unique_condition_count}` "
+                f"(trades=`{item.settled_trade_count}`)",
                 f"- Excluded Trades: `{item.excluded_trade_count}` "
                 f"({dict(item.excluded_trade_reasons or {})})",
                 f"- Underdog Trades: `{item.underdog_trade_count}` | "
@@ -424,10 +465,18 @@ def _audit_single_asset(
     cp_counts = dict(cp_counts_obj) if isinstance(cp_counts_obj, dict) else {}
 
     settled_count = int(str(paper["settled_trade_count"]))
+    settled_unique_cond_count = int(str(paper["settled_unique_condition_count"]))
     open_count = int(str(paper["open_trade_count"]))
     excluded_count = int(str(paper["excluded_trade_count"]))
     excluded_reasons_raw = paper["excluded_trade_reasons"]
     excluded_reasons = dict(excluded_reasons_raw) if isinstance(excluded_reasons_raw, dict) else {}
+    run_ids_raw = paper["evaluated_paper_run_ids"]
+    evaluated_run_ids = (
+        tuple(str(item) for item in run_ids_raw)
+        if isinstance(run_ids_raw, (list, tuple))
+        else ()
+    )
+    mixed_runs = bool(paper["mixed_paper_runs"])
     prob_sample_count = int(str(paper["probability_sample_count"]))
     win_count = int(str(paper["win_count"]))
     loss_count = int(str(paper["loss_count"]))
@@ -499,9 +548,18 @@ def _audit_single_asset(
         failed.append("MODEL_NOT_PROMOTED_FOR_PAPER")
         insufficient_codes.append("MODEL_NOT_PROMOTED_FOR_PAPER")
 
+    min_unique_conds = policy.effective_minimum_burn_in_unique_conditions
+    sample_insufficient = False
     if settled_count < policy.minimum_burn_in_trades:
         failed.append("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT")
         insufficient_codes.append("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT")
+        sample_insufficient = True
+    if settled_unique_cond_count < min_unique_conds:
+        failed.append("BURN_IN_UNIQUE_CONDITIONS_INSUFFICIENT")
+        insufficient_codes.append("BURN_IN_UNIQUE_CONDITIONS_INSUFFICIENT")
+        sample_insufficient = True
+
+    if sample_insufficient:
         if settled_count == 0 or realized_brier is None or prob_sample_count < settled_count:
             failed.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
             insufficient_codes.append("BURN_IN_PROBABILITY_EVIDENCE_MISSING")
@@ -567,9 +625,13 @@ def _audit_single_asset(
         ),
         _gate(
             "Burn-In Settled Sample",
-            ("BURN_IN_SETTLED_SAMPLE_INSUFFICIENT",),
+            (
+                "BURN_IN_SETTLED_SAMPLE_INSUFFICIENT",
+                "BURN_IN_UNIQUE_CONDITIONS_INSUFFICIENT",
+            ),
             f"attributed_settled={settled_count}>={policy.minimum_burn_in_trades}, "
-            f"excluded={excluded_count}",
+            f"unique_conditions={settled_unique_cond_count}>={min_unique_conds}, "
+            f"runs={list(evaluated_run_ids)}, excluded={excluded_count}",
         ),
         _gate(
             "Burn-In Expectancy & Drawdown",
@@ -577,6 +639,7 @@ def _audit_single_asset(
                 "BURN_IN_EXPECTANCY_NOT_POSITIVE",
                 "BURN_IN_DRAWDOWN_EXCEEDED",
                 "BURN_IN_SETTLED_SAMPLE_INSUFFICIENT",
+                "BURN_IN_UNIQUE_CONDITIONS_INSUFFICIENT",
             ),
             f"pnl={realized_pnl:+.4f}, "
             f"max_dd={effective_dd:.4f}<={policy.maximum_drawdown_usdc:.2f}",
@@ -636,6 +699,9 @@ def _audit_single_asset(
         excluded_trade_count=excluded_count,
         excluded_trade_reasons=excluded_reasons,
         probability_sample_count=prob_sample_count,
+        settled_unique_condition_count=settled_unique_cond_count,
+        evaluated_paper_run_ids=evaluated_run_ids,
+        mixed_paper_runs=mixed_runs,
     )
 
 
@@ -753,7 +819,8 @@ def _read_paper_5m_rows(
             conn.row_factory = sqlite3.Row
             trade_rows = conn.execute(
                 """
-                SELECT t.trade_id, t.asset, t.side, t.status, t.payload_json, t.observed_at,
+                SELECT t.trade_id, t.condition_id, t.asset, t.side, t.status,
+                       t.payload_json, t.observed_at,
                        s.realized_paper_pnl AS settled_pnl,
                        s.win_loss AS settled_win_loss,
                        s.official_winning_side AS settled_winning_side,
@@ -859,6 +926,16 @@ def _trade_attribution_exclusion_reason(
     trade_ts = _parse_iso_utc(payload.get("decision_at") or row.get("observed_at"))
     if trade_ts is None:
         return "MISSING_TRADE_TIMESTAMP"
+    window_end = _parse_iso_utc(payload.get("window_end"))
+    if window_end is None:
+        return "MISSING_WINDOW_END"
+    actual_tte = (window_end - trade_ts).total_seconds()
+    if (
+        actual_tte <= 0.0
+        or abs(actual_tte - float(v2_artifact.selected_checkpoint))
+        > float(v2_artifact.checkpoint_tolerance_seconds) + 1e-6
+    ):
+        return "CHECKPOINT_TIMING_OUT_OF_WINDOW"
     if report_now is not None and trade_ts > report_now:
         return "AFTER_REPORT_TIMESTAMP"
     settled_ts = _parse_iso_utc(row.get("settled_at") or payload.get("settled_at"))
@@ -893,6 +970,8 @@ def _aggregate_attributed_paper_stats(
     kelly_fracs: list[float] = []
     brier_terms: list[float] = []
     ll_terms: list[float] = []
+    settled_condition_ids: set[str] = set()
+    evaluated_run_ids: set[str] = set()
     excluded_reasons: Counter[str] = Counter()
 
     for row in rows:
@@ -922,6 +1001,14 @@ def _aggregate_attributed_paper_stats(
             excluded_reasons[exclusion] += 1
             continue
 
+        run_id_raw = payload.get("paper_run_id")
+        run_id = (
+            run_id_raw.strip()
+            if isinstance(run_id_raw, str) and run_id_raw.strip()
+            else "UNSPECIFIED"
+        )
+        evaluated_run_ids.add(run_id)
+
         kelly_f = _opt_float(payload.get("kelly_applied_fraction"))
         if kelly_f is not None:
             kelly_fracs.append(kelly_f)
@@ -929,6 +1016,10 @@ def _aggregate_attributed_paper_stats(
             if status == "OPEN":
                 open_count += 1
             continue
+
+        cond_id_raw = row.get("condition_id") or payload.get("condition_id")
+        if isinstance(cond_id_raw, str) and cond_id_raw.strip():
+            settled_condition_ids.add(cond_id_raw.strip())
 
         win_loss = str(row["settled_win_loss"] or payload.get("win_loss") or "").upper()
         pnl = raw_pnl
@@ -986,11 +1077,15 @@ def _aggregate_attributed_paper_stats(
         else:
             pf = 0.0
 
+    sorted_runs = sorted(evaluated_run_ids)
     return {
         "settled_trade_count": settled,
+        "settled_unique_condition_count": len(settled_condition_ids),
         "open_trade_count": open_count,
         "excluded_trade_count": sum(excluded_reasons.values()),
         "excluded_trade_reasons": dict(sorted(excluded_reasons.items())),
+        "evaluated_paper_run_ids": sorted_runs,
+        "mixed_paper_runs": len(sorted_runs) > 1,
         "probability_sample_count": len(brier_terms),
         "win_count": wins,
         "loss_count": losses,

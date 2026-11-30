@@ -242,13 +242,14 @@ def polybolt_auth_frame(
         "secret": credentials.secret,
         "passphrase": credentials.passphrase,
     }
-    if credentials.chainlink_api_key is not None:
-        auth_payload["chainlink_api_key"] = credentials.chainlink_api_key
-    return {
+    frame: dict[str, object] = {
         "op": "auth",
         "rid": rid,
         "auth": auth_payload,
     }
+    if credentials.chainlink_api_key is not None:
+        frame["chainlink_api_key"] = credentials.chainlink_api_key
+    return frame
 
 
 def polybolt_twap_subscribe_frame(
@@ -303,6 +304,87 @@ def polybolt_ping_frame(*, rid: str | None = None) -> dict[str, object]:
     return frame
 
 
+_POLYBOLT_AUTH_FATAL_ERRORS: Final[frozenset[str]] = frozenset(
+    {
+        "auth_invalid",
+        "auth_attempts",
+        "unauthorized",
+        "forbidden",
+        "chainlink_api_key_required",
+        "missing_chainlink_api_key",
+        "invalid_chainlink_api_key",
+        "api_key_required",
+        "missing_api_key",
+        "invalid_api_key",
+        "invalid_credentials",
+        "credentials_required",
+    }
+)
+_POLYBOLT_CONFIG_FATAL_ERRORS: Final[frozenset[str]] = frozenset(
+    {
+        "provider_required",
+        "missing_provider",
+        "invalid_provider",
+        "unsupported_provider",
+        "invalid_subscription",
+        "invalid_filter",
+        "invalid_channel",
+        "invalid_symbol",
+        "invalid_window",
+        "invalid_request",
+        "bad_request",
+        "schema_error",
+        "validation_error",
+    }
+)
+_POLYBOLT_TRANSIENT_ERRORS: Final[frozenset[str]] = frozenset(
+    {
+        "rate_limited",
+        "too_many_requests",
+        "temporarily_unavailable",
+        "service_unavailable",
+        "internal_error",
+        "timeout",
+        "server_error",
+    }
+)
+
+
+def _classify_polybolt_error(error_code: str | None) -> str | None:
+    if not error_code:
+        return None
+    normalized = error_code.strip().lower()
+    if not normalized:
+        return None
+    if normalized == "policy_breach":
+        return "POLICY_BREACH"
+    if normalized in {"auth_unavailable", "auth_required"}:
+        return "AUTH_RETRY"
+    if normalized in _POLYBOLT_TRANSIENT_ERRORS:
+        return "TRANSIENT"
+    if (
+        normalized in _POLYBOLT_AUTH_FATAL_ERRORS
+        or "api_key" in normalized
+        or "chainlink_key" in normalized
+        or "_key" in normalized
+        or "key_" in normalized
+        or "credential" in normalized
+        or "unauthorized" in normalized
+        or "forbidden" in normalized
+    ):
+        return "AUTH_FATAL"
+    if (
+        normalized in _POLYBOLT_CONFIG_FATAL_ERRORS
+        or "provider" in normalized
+        or "schema" in normalized
+        or "filter" in normalized
+        or "subscription" in normalized
+        or normalized.startswith(("invalid_", "missing_", "unsupported_", "bad_"))
+    ):
+        return "CONFIG_FATAL"
+    return "UNKNOWN_ERROR"
+
+
 def parse_polybolt_control_frame(raw: object) -> PolyBoltControlMessage | None:
     """Parse PolyBolt v2 control/auth/heartbeat/error frames; return None for data frames."""
 
@@ -320,8 +402,9 @@ def parse_polybolt_control_frame(raw: object) -> PolyBoltControlMessage | None:
         code = str(code_raw).strip().lower() if code_raw is not None else "unknown_error"
         msg_raw = payload.get("message") or payload.get("msg")
         msg = str(msg_raw) if msg_raw is not None else code
-        fatal = code in {"auth_invalid", "auth_attempts", "policy_breach"}
-        retry_fresh = code in {"auth_unavailable", "auth_required"}
+        category = _classify_polybolt_error(code)
+        fatal = category in {"AUTH_FATAL", "POLICY_BREACH", "CONFIG_FATAL", "UNKNOWN_ERROR"}
+        retry_fresh = category in {"AUTH_RETRY", "TRANSIENT"}
         return PolyBoltControlMessage(
             op="error",
             rid=rid,
@@ -454,11 +537,9 @@ def polybolt_reconnect_decision(
         raise ValueError("attempt must be non-negative")
     jitter = random.random() if jitter_ratio is None else max(0.0, min(1.0, float(jitter_ratio)))
     normalized_error = error_code.strip().lower() if error_code else None
+    error_category = _classify_polybolt_error(normalized_error)
 
-    if close_code == POLYBOLT_CLOSE_AUTH_FAILED or normalized_error in {
-        "auth_invalid",
-        "auth_attempts",
-    }:
+    if close_code == POLYBOLT_CLOSE_AUTH_FAILED or error_category == "AUTH_FATAL":
         return PolyBoltReconnectDecision(
             should_reconnect=False,
             fatal=True,
@@ -466,7 +547,7 @@ def polybolt_reconnect_decision(
             delay_seconds=0.0,
             reason=f"POLYBOLT_AUTH_FATAL:{normalized_error or close_code}",
         )
-    if close_code == POLYBOLT_CLOSE_POLICY_BREACH or normalized_error == "policy_breach":
+    if close_code == POLYBOLT_CLOSE_POLICY_BREACH or error_category == "POLICY_BREACH":
         return PolyBoltReconnectDecision(
             should_reconnect=False,
             fatal=True,
@@ -474,14 +555,22 @@ def polybolt_reconnect_decision(
             delay_seconds=0.0,
             reason=f"POLYBOLT_POLICY_BREACH:{normalized_error or close_code}",
         )
-    if normalized_error in {"auth_unavailable", "auth_required"}:
+    if error_category == "CONFIG_FATAL":
+        return PolyBoltReconnectDecision(
+            should_reconnect=False,
+            fatal=True,
+            fresh_connection=False,
+            delay_seconds=0.0,
+            reason=f"POLYBOLT_CONFIG_FATAL:{normalized_error}",
+        )
+    if error_category == "AUTH_RETRY":
         delay = min(30.0, round(2.0 * (2 ** min(attempt, 4)) * (0.75 + 0.25 * jitter), 3))
         return PolyBoltReconnectDecision(
             should_reconnect=True,
             fatal=False,
             fresh_connection=True,
             delay_seconds=delay,
-            reason=f"POLYBOLT_{normalized_error.upper()}",
+            reason=f"POLYBOLT_{(normalized_error or 'AUTH_RETRY').upper()}",
         )
     if close_code == POLYBOLT_CLOSE_DRAINING:
         return PolyBoltReconnectDecision(
@@ -499,6 +588,23 @@ def polybolt_reconnect_decision(
             fresh_connection=True,
             delay_seconds=delay,
             reason="POLYBOLT_SLOW_CONSUMER_4002",
+        )
+    if error_category == "TRANSIENT":
+        delay = min(30.0, round((2.0 ** min(attempt, 5)) * (0.75 + 0.25 * jitter), 3))
+        return PolyBoltReconnectDecision(
+            should_reconnect=True,
+            fatal=False,
+            fresh_connection=True,
+            delay_seconds=delay,
+            reason=f"POLYBOLT_TRANSIENT:{normalized_error}",
+        )
+    if normalized_error is not None and close_code is None:
+        return PolyBoltReconnectDecision(
+            should_reconnect=False,
+            fatal=True,
+            fresh_connection=False,
+            delay_seconds=0.0,
+            reason=f"POLYBOLT_CONFIG_FATAL:{normalized_error}",
         )
     delay = min(30.0, round((2.0 ** min(attempt, 5)) * (0.75 + 0.25 * jitter), 3))
     return PolyBoltReconnectDecision(

@@ -392,11 +392,13 @@ local and VPS gates pass.
 
 - Canonical remediation log: [AUDIT_REMEDIATION.md](./AUDIT_REMEDIATION.md)
 - Audited baseline: `feat/stage1-5m-data-features` @ `b8f5239aff7ffbdab7c2a7f309198a217c2c02c2`
-- All 19 findings (`F01`–`F17`, `EXTRA-1`, `EXTRA-2`) independently confirmed and remediated
-  across five initial waves (`93c4fa5`, `239742c`, `585a077`, `2ad77ce`, `a06d527`) plus
-  Round-2 residual counterexample hardening (`44672ba`, `604 passed, 1 skipped`).
+- Remediation progression:
+  - Waves 1–5 (`93c4fa5`, `239742c`, `585a077`, `2ad77ce`, `a06d527`) and docs (`6cc5fdc`)
+  - Round-2 residual counterexample hardening (`44672ba`, `10d6d93`; note GitHub Actions run `46368958885` failed 1 test in `test_clean_paper_reset.py` due to non-root `os.chown` on `ubuntu-latest`)
+  - Round-3 final acceptance fixes: `F17` top-level `chainlink_api_key` & fatal error classification, `CI-RESET` `reset_paper_run.py` root privilege guard & test isolation, `F01` real transport reconnect propagation, `F15` condition-level retry budget across rotating `evidence_hash`, `F03` actual `window_end - decision_at` check + independent unique condition count + explicit run scope, plus Kelly post-reprice budget convergence and fail-closed legacy orphan retry conflict rejection.
 - Safety defaults unchanged: `APP_MODE=PAPER`, `LIVE_TRADING_ENABLED=False`,
   `real_order_submission=False`.
-- Live PolyBolt authenticated WS connectivity (`F17`) remains `BLOCKED` pending live CLOB L2
-  + Chainlink API key validation; software remediation verification does NOT claim verified
-  live market predictive edge or profitability.
+- Strict verification boundary:
+  - Offline software behavior is verified by local pytest/ruff/mypy/compileall/bash checks and the GitHub Actions CI run recorded on PR #2 for the exact pushed HEAD commit.
+  - Live PolyBolt authenticated WS connectivity (`F17`, `wss://ws-live-v2.polymarket.com/ws`) remains **`BLOCKED_EXTERNAL`** (no live CLOB L2 / Chainlink credentials or outbound authenticated session in sandbox).
+  - Live market predictive edge, real fill quality, and profitability remain **`NOT_VERIFIED_LIVE_MARKET`**.

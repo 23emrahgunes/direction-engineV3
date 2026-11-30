@@ -518,8 +518,45 @@ class SQLitePaperRepository:
 
         encoded_exec = json.dumps(_jsonable(exec_dict), sort_keys=True, separators=(",", ":"))
         encoded_trade = json.dumps(_jsonable(trade_dict), sort_keys=True, separators=(",", ":"))
+        incoming_plan_sig = _execution_plan_signature(exec_dict.get("plan"))
         with sqlite3.connect(self._path) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            existing_exec_row = connection.execute(
+                "SELECT plan_id, payload_json FROM paper_executions WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing_exec_row is not None:
+                existing_plan_id = str(existing_exec_row[0])
+                if existing_plan_id != plan_id:
+                    raise ValueError(
+                        f"conflicting retry for idempotency_key={idempotency_key!r}: "
+                        f"stored plan_id={existing_plan_id!r} != incoming plan_id={plan_id!r}"
+                    )
+                existing_payload = json.loads(str(existing_exec_row[1]))
+                stored_plan_obj = (
+                    existing_payload.get("plan") if isinstance(existing_payload, dict) else None
+                )
+                stored_plan_sig = _execution_plan_signature(stored_plan_obj)
+                if (
+                    stored_plan_sig is not None
+                    and incoming_plan_sig is not None
+                    and stored_plan_sig != incoming_plan_sig
+                ):
+                    raise ValueError(
+                        f"conflicting execution plan retry for idempotency_key={idempotency_key!r}"
+                    )
+            existing_trade_row = connection.execute(
+                "SELECT decision_id, strategy, asset, horizon, condition_id, side "
+                "FROM paper_trade_snapshots WHERE trade_id=?",
+                (trade_id,),
+            ).fetchone()
+            if existing_trade_row is not None:
+                expected_trade_sig = (decision_id, strategy, asset, horizon, condition_id, side)
+                actual_trade_sig = tuple(str(col) for col in existing_trade_row)
+                if actual_trade_sig != expected_trade_sig:
+                    raise ValueError(
+                        f"conflicting trade snapshot retry for trade_id={trade_id!r}"
+                    )
             connection.execute(
                 "INSERT OR IGNORE INTO paper_executions VALUES (?,?,?,?)",
                 (idempotency_key, plan_id, encoded_exec, recorded_at.isoformat()),
@@ -939,6 +976,24 @@ class SQLitePaperRepository:
             if condition_id not in latest:
                 latest[condition_id] = _corpus_label_task_from_row(row)
         return latest
+
+    def corpus_label_attempt_totals_by_condition(self) -> dict[str, int]:
+        """Return total label attempts per condition across all evidence_hash rows (F15)."""
+
+        if not self._path.exists():
+            return {}
+        with sqlite3.connect(self._path) as connection:
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT condition_id, COALESCE(SUM(attempt_count), 0)
+                    FROM paper_corpus_label_tasks
+                    GROUP BY condition_id
+                    """
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}
+        return {str(row[0]): int(row[1] or 0) for row in rows}
 
     def save_identity_overlay_once(
         self,
@@ -2248,3 +2303,48 @@ def _jsonable(value: object) -> object:
     if isinstance(value, (tuple, list)):
         return [_jsonable(item) for item in value]
     return value
+
+
+def _execution_plan_signature(
+    plan_obj: object,
+) -> (
+    tuple[
+        str,
+        str,
+        str,
+        tuple[tuple[str, str, str, str, str, str, Decimal, Decimal], ...],
+    ]
+    | None
+):
+    if not isinstance(plan_obj, Mapping):
+        return None
+    normalized = _jsonable(dict(plan_obj))
+    if not isinstance(normalized, dict):
+        return None
+    decision_id = str(normalized.get("decision_id", ""))
+    risk_decision_id = str(normalized.get("risk_decision_id", ""))
+    mode = str(normalized.get("mode", ""))
+    intents_raw = normalized.get("intents")
+    intents_sig: list[tuple[str, str, str, str, str, str, Decimal, Decimal]] = []
+    if isinstance(intents_raw, list):
+        for item in intents_raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                qty = Decimal(str(item.get("quantity", "0")))
+                px = Decimal(str(item.get("limit_price", "0")))
+            except Exception:
+                return None
+            intents_sig.append(
+                (
+                    str(item.get("client_order_id", "")),
+                    str(item.get("candidate_id", "")),
+                    str(item.get("strategy", "")),
+                    str(item.get("market_id", "")),
+                    str(item.get("token_id", "")),
+                    str(item.get("side", "")),
+                    qty,
+                    px,
+                )
+            )
+    return (decision_id, risk_decision_id, mode, tuple(intents_sig))

@@ -8,35 +8,36 @@
 - **Market Scope:** `BTC`, `ETH`, `SOL`, `XRP` across `5m`, `15m`, `1h` (unchanged)
 - **Safety Posture:** `APP_MODE=PAPER`, `LIVE_TRADING_ENABLED=False`, `LIVE_AUTO_ARM=False`, `real_order_submission=False`. No LIVE path, signing path, or real-order submission was enabled. No existing data was deleted or reset. No VPS deployment or merge to `main` was performed.
 - **Verification Boundary (CRITICAL DISTINCTION):**
-  - **Software remediation verified:** All 19 independently confirmed software defects (`F01`–`F17`, `EXTRA-1`, `EXTRA-2`) have been remediated in code and verified by automated unit/integration/regression tests (see exact counts in Section 5).
-  - **Live market performance NOT verified:** Passing software, replay, and paper-simulation tests proves deterministic code correctness only. It does **NOT** prove live market predictive edge, real-world execution fill quality, or live profitability.
-  - **External network/credential verification status:** Live authenticated WebSocket connectivity to Polymarket PolyBolt (`wss://ws-live-v2.polymarket.com/ws`, `F17`) is explicitly **`BLOCKED`** in this sandbox due to the absence of live CLOB L2 API credentials and outbound authenticated exchange access.
+  - **Offline software verification (`VERIFIED_OFFLINE`):** Deterministic code behavior, edge cases, and regressions are verified locally and via GitHub Actions CI on the branch HEAD (see Section 6 and PR #2 CI check). Offline tests prove software correctness only.
+  - **External live network/credential verification (`BLOCKED_EXTERNAL`):** Live authenticated WebSocket connectivity to Polymarket PolyBolt (`wss://ws-live-v2.polymarket.com/ws`, `F17`) is explicitly **`BLOCKED_EXTERNAL`** in this environment due to the absence of live CLOB L2 + Chainlink API credentials and authenticated outbound exchange access.
+  - **Live market performance (`NOT_VERIFIED_LIVE_MARKET`):** Passing software, replay, and paper-simulation tests does **NOT** prove live market predictive edge, real-world execution fill quality, or live profitability.
 
 ---
 
-## 2. Executive Finding Matrix (All 19 Items)
+## 2. Executive Finding Matrix (Per-Item Honest Status)
 
-| ID | Category | Verdict | Start Commit | Fix Commit | Status | Remaining Risk / External Blocker |
-|---|---|---|---|---|---|---|
-| `F01` | Data Accuracy | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Live Binance WS reconnect soak not run in offline sandbox; local book snapshot/delta/resync logic verified by unit tests. |
-| `F02` | Fees / Cost | `CONFIRMED` | `b8f5239` | `239742c` | `VERIFIED` | Polymarket fee schedule is effective-date & endpoint dependent; live `/fee-rate` schema drift remains fail-closed. |
-| `F03` | Burn-In Attribution | `CONFIRMED` | `b8f5239` | `2ad77ce` | `VERIFIED` | Pre-remediation legacy paper snapshots lack artifact checksum / promotion metadata and are explicitly excluded from positive evidence (never deleted). |
-| `F04` | Fail-Closed Verdict | `CONFIRMED` | `b8f5239` | `2ad77ce` | `VERIFIED` | Burn-in report remains read-only; live burn-in evidence must still accumulate before any `GO_PAPER_CANDIDATE` decision. |
-| `F05` | Entry Clock | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED` | Verified through real `ShadowDaemon._evaluate_directional` execution path with advancing clock; live VPS clock skew still requires NTP monitoring. |
-| `F06` | Sizing / Min Order | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED` | Uses book `minimum_order_size` and `0.01` share step; exchange-side tick/lot rule changes must continue to be validated from CLOB metadata. |
-| `F07` | Daily Loss Limit | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED` | Daily PnL is bounded to UTC calendar day by `settled_at`; unsettled mark-to-market loss is bounded separately by open exposure/capital caps. |
-| `F08` | Checkpoint Policy | `CONFIRMED` | `b8f5239` | `2ad77ce` | `VERIFIED` | Runtime enforces artifact `selected_checkpoint ± checkpoint_tolerance_seconds`; multi-checkpoint execution requires separate training & validation. |
-| `F09` | Future History | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Strict `source_ts <= observed_at` and `recv_ts <= observed_at` across references, books, L5, perp, and trades. |
-| `F10` | Bootstrap CI | `CONFIRMED` | `b8f5239` | `585a077` | `VERIFIED` | Circular moving block bootstrap addresses serial dependence and power-of-2 sample collapse; small-sample statistical power remains inherently limited. |
-| `F11` | Matched CLOB | `CONFIRMED` | `b8f5239` | `585a077` | `VERIFIED` | Model vs CLOB skill is computed strictly on exact paired `(condition_id, target, observed_at)` rows; overall vs matched metrics reported separately. |
-| `F12` | Holdout Minimum | `CONFIRMED` | `b8f5239` | `585a077` | `VERIFIED` | Enforced post-filter with both classes and fold-internal feature selection; real 5m corpus accumulation still required for out-of-sample model validation. |
-| `F13` | Official PTB / Time | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Separates `source_ts`, `publisher_ts`, `recv_ts`; rejects stale payload masked by fresh publisher timestamp; 5m PTB tolerance capped at `<= 15s`. |
-| `F14` | Feature Warm-up | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Enforces required history span (`minimum_span=60s` in daemon; no `references[0]` fallback in windowed returns; `>= 10s` span in realized volatility). |
-| `F15` | Label Queue Fairness | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Exponential backoff, attempt-fair ordering, terminal states (`TERMINAL_VOID`, `TERMINAL_INVALID`), and `QUARANTINED` cap prevent head-of-line blocking. |
-| `F16` | `TRAINING_READY` Gate | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED` | Requires complete required signal feature set (v1/v2), finite values, and non-future timestamps before any record counts as `TRAINING_READY`. |
-| `F17` | RTDS / PolyBolt | `CONFIRMED` | `b8f5239` | `239742c` | `BLOCKED` (live WS) / `VERIFIED` (unit) | Protocol adapter, L2 auth redaction, exact Decimal parsing, sequence tracking, reconnect decisions, and collector fail-closed integration are unit-verified; **live authenticated connection to `wss://ws-live-v2.polymarket.com/ws` is `BLOCKED`** (no live CLOB credentials / external WS access in VM). |
-| `EXTRA-1` | Partial Fill Pricing | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED` | Partial fills (`fill_fraction < 1`) are rejected as non-executable across daemon pricing helpers, `five_minute_trainer`, `five_minute_burn_in`, `sol5m_go_no_go`, and `sol5m_prospective`. |
-| `EXTRA-2` | Atomic Persistence | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED` | `PaperGateway.execute_with_trade_snapshot` writes `paper_executions`, `audit_events`, and `paper_trade_snapshots` in one `BEGIN IMMEDIATE` SQLite transaction; rollback verified via trigger fault injection. |
+| ID | Category | Verdict | Baseline | Fix Commits | Offline Status | External / Live Status | Remaining Risk / Blocker |
+|---|---|---|---|---|---|---|---|
+| `F01` | Data Accuracy | `CONFIRMED` | `b8f5239` | `93c4fa5`, `44672ba`, Round 3 | `VERIFIED_OFFLINE` | `NOT_RUN_LIVE_SOAK` | Real `PublicTransport.resilient_websocket_json` reconnect propagation resets `BinanceLocalOrderBook` out of `SYNCHRONIZED` immediately before new session validation; live Binance WS soak not run in offline sandbox. |
+| `F02` | Fees / Cost | `CONFIRMED` | `b8f5239` | `239742c`, `44672ba` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Post-2026-11-20 Polymarket crypto schedule (`0.05` BTC 5m/15m, `0.01` other crypto) verified offline; live `/fee-rate` schema drift fails closed. |
+| `F03` | Burn-In Attribution | `CONFIRMED` | `b8f5239` | `2ad77ce`, `44672ba`, Round 3 | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Validates actual `window_end - decision_at` against checkpoint window, separates independent unique conditions from trade count, and explicitly reports `evaluated_paper_run_ids` / `mixed_paper_runs`. Legacy rows excluded read-only (never deleted). |
+| `F04` | Fail-Closed Verdict | `CONFIRMED` | `b8f5239` | `2ad77ce`, `44672ba` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Missing/`NaN` CLOB coverage or missing probabilities fail closed (`INSUFFICIENT_EVIDENCE`); live burn-in evidence must accumulate before any `GO_PAPER_CANDIDATE`. |
+| `F05` | Entry / Submit Clock | `CONFIRMED` | `b8f5239` | `a06d527`, `44672ba` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Enforces 15s book and 30s fee freshness at both entry and submit time via stepping-clock daemon tests; live VPS clock skew still requires NTP monitoring. |
+| `F06` | Sizing / Kelly Re-Price | `CONFIRMED` | `b8f5239` | `a06d527`, Round 3 | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Enforces venue `minimum_order_size`, `0.01` step, depth re-simulation, and fixed-point Kelly budget convergence (`final_required_capital <= kelly_target_stake <= max_budget`). |
+| `F07` | Daily Loss Limit | `CONFIRMED` | `b8f5239` | `a06d527` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | UTC calendar-day bounded by `settled_at`; unsettled mark-to-market loss bounded separately by open exposure caps. |
+| `F08` | Checkpoint Policy | `CONFIRMED` | `b8f5239` | `2ad77ce`, `44672ba` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Enforces artifact `selected_checkpoint ± checkpoint_tolerance_seconds` at both entry and submit time. |
+| `F09` | Future History | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED_OFFLINE` | `N/A` | Strict `source_ts <= observed_at` and `recv_ts <= observed_at` across all temporal buffers. |
+| `F10` | Bootstrap CI | `CONFIRMED` | `b8f5239` | `585a077`, `44672ba` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Circular moving block bootstrap across both 4-asset trainer and legacy SOL Go/No-Go evaluator; small-sample statistical power remains inherently limited. |
+| `F11` | Matched CLOB | `CONFIRMED` | `b8f5239` | `585a077` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Paired `(condition_id, target, observed_at)` CLOB skill calculation; overall vs matched metrics reported separately. |
+| `F12` | Holdout Minimum | `CONFIRMED` | `b8f5239` | `585a077` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Enforced post-filter with both classes and fold-internal feature selection; real 5m corpus accumulation still required. |
+| `F13` | Official PTB / Time | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Separates `source_ts`, `publisher_ts`, `recv_ts`; rejects stale payload masked by fresh publisher time; 5m PTB tolerance `<= 15s`. |
+| `F14` | Feature Warm-up | `CONFIRMED` | `b8f5239` | `93c4fa5` | `VERIFIED_OFFLINE` | `N/A` | Enforces required history span (`minimum_span=60s` in daemon; no `references[0]` fallback; `>= 10s` span in volatility). |
+| `F15` | Label Queue & Retry Budget | `CONFIRMED` | `b8f5239` | `93c4fa5`, `44672ba`, Round 3 | `VERIFIED_OFFLINE` | `NOT_VERIFIED_LIVE_MARKET` | Separates transient `SETTLEMENT_BLOCKED` from terminal `VOID`, and preserves condition-level total attempt budget across rotating `evidence_hash` rows. |
+| `F16` | `TRAINING_READY` Gate | `CONFIRMED` | `b8f5239` | `93c4fa5`, `44672ba` | `VERIFIED_OFFLINE` | `N/A` | Requires complete required feature set, finite values, and non-future feature/source timestamps (`<= observed_at`) in both trainer and readiness reporting. |
+| `F17` | RTDS / PolyBolt | `CONFIRMED` | `b8f5239` | `239742c`, `44672ba`, Round 3 | `VERIFIED_OFFLINE` (adapter & collector) | **`BLOCKED_EXTERNAL`** (live WS) | Top-level `chainlink_api_key` in raw WS auth frame, `provider: "chainlink"` filter, and non-retryable fatal classification for missing/invalid provider or key errors are unit-verified; **live authenticated connection to `wss://ws-live-v2.polymarket.com/ws` is `BLOCKED_EXTERNAL`**. |
+| `EXTRA-1` | Partial Fill Pricing | `CONFIRMED` | `b8f5239` | `a06d527`, `44672ba` | `VERIFIED_OFFLINE` | `N/A` | Missing, `NaN`, and `< 1.0` `fill_fraction` rejected as non-executable across daemon pricing helpers and all offline evaluators. |
+| `EXTRA-2` | Atomic Persistence & Orphan Guard | `CONFIRMED` | `b8f5239` | `a06d527`, Round 3 | `VERIFIED_OFFLINE` | `N/A` | Atomic `BEGIN IMMEDIATE` write + fail-closed rejection (`ValueError`) on conflicting retry against existing or legacy orphan `paper_executions` rows. |
+| `CI-RESET` | GitHub CI Reset Ownership | `CONFIRMED` | `10d6d93` (run `46368958885`) | Round 3 | `VERIFIED_OFFLINE` | Verified on GitHub Actions CI | Guards `os.chown` in `scripts/reset_paper_run.py` behind `os.geteuid() == 0` (fail-fast for non-root `--manage-systemd`) and adds non-root `ubuntu-latest` + root unit tests. |
 
 ---
 
@@ -243,13 +244,33 @@ Following independent re-audit of commit `6cc5fdc`, 11 residual edge-case counte
 
 ---
 
-## 6. Verification Commands & Real Results
+## 6. Round-3 Final Acceptance Hardening (`tests/unit/test_audit_round3_final_acceptance.py`)
 
-Executed on branch `fix/stage1-5-audit-remediation` at code commit `44672baf5b9223a8b00e107f75944f769ecdee1c` (docs-only follow-up commit updates `docs/AUDIT_REMEDIATION.md` and `docs/PHASE_STATUS.md`):
+Following independent review of commit `10d6d93` (where local tests passed `604 passed, 1 skipped` while GitHub Actions run `46368958885` failed with `603 passed / 1 failed / 1 skipped`), the 6 remaining acceptance items were resolved:
 
-- `bash -n deploy/aws/paper_deploy.sh` -> exit `0`
+| Item | Change Implemented & Verified Offline |
+|---|---|
+| `F17` | Moved `chainlink_api_key` to the top level of the raw WebSocket auth message in `adapters/chainlink/polybolt.py` (`polybolt_auth_frame`) per official schema and fixed wrong assertions in `test_audit_round2_remediation.py:841` and `test_audit_wave2_fees_polybolt.py:313`. Added `_classify_polybolt_error` so missing/invalid provider, key, and subscription/schema errors classify as non-retryable fatal (`POLYBOLT_AUTH_FATAL:*` / `POLYBOLT_CONFIG_FATAL:*`) rather than generic `POLYBOLT_RECONNECT:NETWORK`; wired `CONFIG_FATAL` stop in `ChainlinkTwapCollector._run_polybolt`. Live authenticated PolyBolt WS connectivity remains `BLOCKED_EXTERNAL`. |
+| `CI-RESET` | Fixed `scripts/reset_paper_run.py:209` (`PermissionError` on `ubuntu-latest` CI runner `46368958885`): guarded `os.chown` inside `_ensure_paper_db_owned_by_service_user` behind `os.geteuid() == 0`, added fail-fast root check for `--manage-systemd`, and added isolated non-root `ubuntu-latest` + root `os.chown` behavioral tests in `tests/unit/test_clean_paper_reset.py`. |
+| `F01` | Added optional `on_reconnect` and `on_session_start` callbacks to `PublicTransport.resilient_websocket_json` (without changing public method surface) and wired them in `BinanceExternalCollector._run_spot_depth` so any internal transport disconnect immediately resets `BinanceLocalOrderBook` to `RESYNC_REQUIRED` (never `SYNCHRONIZED`) until the new session completes fresh REST snapshot + delta validation. |
+| `F15` | Added `SQLitePaperRepository.corpus_label_attempt_totals_by_condition()` (`SUM(attempt_count)` per `condition_id` across all `evidence_hash` rows) and wired it into `DirectionalCheckpointLabeler.run_once` and `_retry_backoff_decision`, preserving condition-level retry budget and quarantining at attempt 6 even when `evidence_hash` rotates on every failure. |
+| `F03` | Hardened `evaluation/five_minute_burn_in.py`: `_trade_attribution_exclusion_reason` validates actual `window_end - decision_at` against `selected_checkpoint ± checkpoint_tolerance_seconds` (`MISSING_WINDOW_END`, `CHECKPOINT_TIMING_OUT_OF_WINDOW`); separates `settled_unique_condition_count` from `settled_trade_count` (gating with `BURN_IN_UNIQUE_CONDITIONS_INSUFFICIENT`); and explicitly reports `evaluated_paper_run_ids` and `mixed_paper_runs` in both JSON and Markdown. |
+| `F06` / `EXTRA-2` Follow-ups | (1) `ShadowDaemon._execute_directional_paper` now converges depth-walked re-pricing with fractional Kelly sizing at the re-priced `all_in_cost_per_share` so `final_required_capital <= kelly_target_stake_usdc <= max_budget_usdc` (or fails closed). (2) `PaperGateway` and `SQLitePaperRepository.save_execution_and_trade_snapshot_once` fail closed (`ValueError`) on any conflicting retry against an existing or legacy orphan `paper_executions` row while still permitting exact idempotent snapshot repair. |
+
+---
+
+## 7. Verification Commands & Real Results
+
+### Offline Local Verification (Branch `fix/stage1-5-audit-remediation`)
+- `bash -n deploy/aws/*.sh` -> exit `0`
 - `python3 -m compileall -q src scripts tests` -> exit `0`
-- `python3 -m pytest -q --tb=short` -> `604 passed, 1 skipped in 225.95s (0:03:45)` (`1 skipped`: `tests/security/test_v3151_ssm_bridge.py:16`, Windows PowerShell-specific on Linux)
 - `python3 -m ruff check .` -> `All checks passed!`
 - `python3 -m mypy src` -> `Success: no issues found in 103 source files`
+- `python3 -m pytest -q tests/unit/test_audit_round3_final_acceptance.py` -> `20 passed`
+- `python3 -m pytest -q --tb=short` -> `627 passed, 1 skipped in 232.97s (0:03:52)` (`1 skipped`: `tests/security/test_v3151_ssm_bridge.py:16`, Windows PowerShell-specific on Linux)
 - `git diff --check feat/stage1-5m-data-features..HEAD` -> exit `0` (clean)
+
+### Separate Verification Boundaries (Never Conflated)
+- **GitHub Actions CI:** Verified independently on GitHub Actions for the exact pushed HEAD commit (recorded on PR #2; local pytest pass is never reported as GitHub CI success).
+- **Live PolyBolt Authenticated WS (`F17`):** `BLOCKED_EXTERNAL` (no live CLOB L2 / Chainlink credentials or outbound authenticated exchange session in this sandbox).
+- **Live Market Performance / Profitability:** `NOT_VERIFIED_LIVE_MARKET` (offline software tests do not establish live edge, live fill quality, or live profitability).

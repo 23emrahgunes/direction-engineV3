@@ -398,6 +398,7 @@ def _seed_burn_in_env(
                 "checkpoint_tolerance_seconds": "12.0",
             },
             "decision_at": t_obs.isoformat(),
+            "window_end": (t_obs + timedelta(seconds=60)).isoformat(),
             "p_up": "0.70",
             "stake": "1.00",
         }
@@ -838,7 +839,8 @@ def test_f17_polybolt_post_nov30_auth_chainlink_api_key_and_provider_filter() ->
     auth = polybolt_auth_frame(creds)
     assert auth["op"] == "auth"
     assert isinstance(auth["auth"], dict)
-    assert auth["auth"]["chainlink_api_key"] == "cl-key-super-secret"
+    assert auth["chainlink_api_key"] == "cl-key-super-secret"
+    assert "chainlink_api_key" not in auth["auth"]
 
     # Subscribe filter MUST send "provider": "chainlink" (not "source")
     sub = polybolt_twap_subscribe_frame([Asset.BTC, Asset.ETH])

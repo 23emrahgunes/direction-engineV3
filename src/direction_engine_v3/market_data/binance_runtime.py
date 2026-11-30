@@ -614,11 +614,23 @@ class BinanceExternalCollector:
         url = stream_url(asset, "depth@100ms", perpetual=False)
         metrics = self._metrics[asset]
         local_book = self._local_books[asset]
+
+        def _on_transport_reconnect(_attempt: int, exc: Exception) -> None:
+            metrics.last_error = f"WS_RECONNECT:{type(exc).__name__}: {exc}"[:240]
+            local_book.reset(count_resync=True)
+
+        def _on_session_start(attempt: int) -> None:
+            if attempt > 1 or local_book.is_synchronized:
+                local_book.reset(count_resync=local_book.last_update_id is not None)
+
         while not stop_event.is_set():
             local_book.reset(count_resync=local_book.last_update_id is not None)
             try:
                 async for payload in self._transport.resilient_websocket_json(
-                    url, retry_policy=self._retry_policy
+                    url,
+                    retry_policy=self._retry_policy,
+                    on_reconnect=_on_transport_reconnect,
+                    on_session_start=_on_session_start,
                 ):
                     if stop_event.is_set():
                         return

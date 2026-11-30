@@ -643,6 +643,12 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
     ]
     for idx in range(25):
         tag, ts, base_payload = bad_cases[idx % len(bad_cases)]
+        obs_ts = ts + timedelta(seconds=idx)
+        row_payload = {
+            **base_payload,
+            "decision_at": obs_ts.isoformat(),
+            "window_end": (obs_ts + timedelta(seconds=60)).isoformat(),
+        }
         paper.save_trade_snapshot(
             trade_id=f"tr-bad-{tag}-{idx}",
             decision_id=f"dec-bad-{idx}",
@@ -652,8 +658,8 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
             condition_id=f"cond-bad-{idx}",
             side="UP",
             status="SETTLED",
-            observed_at=ts + timedelta(seconds=idx),
-            payload=base_payload,
+            observed_at=obs_ts,
+            payload=row_payload,
         )
 
     report = run_5m_burn_in_audit(
@@ -724,6 +730,7 @@ def test_f04_missing_clob_benchmark_or_missing_probabilities_never_pass_or_go(
             ),
         )
         for idx in range(24):
+            obs_ts = TRAINED_THROUGH + timedelta(days=2, minutes=5 * idx)
             payload: dict[str, object] = {
                 "side": "UP",
                 "stake": "1.00",
@@ -733,7 +740,16 @@ def test_f04_missing_clob_benchmark_or_missing_probabilities_never_pass_or_go(
                 "model_version": art_payload["model_id"],
                 "model_artifact_checksum": art_payload["artifact_checksum"],
                 "promotion_id": "promo-f04",
-                "decision_policy": {"min_net_edge": "0.05", "uncertainty_buffer": "0.02"},
+                "selected_checkpoint": 60,
+                "checkpoint_tolerance_seconds": 12.0,
+                "decision_at": obs_ts.isoformat(),
+                "window_end": (obs_ts + timedelta(seconds=60)).isoformat(),
+                "decision_policy": {
+                    "min_net_edge": "0.05",
+                    "uncertainty_buffer": "0.02",
+                    "target_checkpoint_seconds": "60",
+                    "checkpoint_tolerance_seconds": "12.0",
+                },
                 "real_order_submission": False,
             }
             if case != "missing_probabilities":
@@ -747,7 +763,7 @@ def test_f04_missing_clob_benchmark_or_missing_probabilities_never_pass_or_go(
                 condition_id=f"cond-f04-{idx}",
                 side="UP",
                 status="SETTLED",
-                observed_at=TRAINED_THROUGH + timedelta(days=2, minutes=5 * idx),
+                observed_at=obs_ts,
                 payload=payload,
             )
 

@@ -310,7 +310,8 @@ def test_f17_polybolt_credentials_redaction_and_handshake_frames() -> None:
     assert auth["rid"] == "a1"
     assert isinstance(auth["auth"], dict)
     assert auth["auth"]["apiKey"] == "key-secret-1"
-    assert auth["auth"]["chainlink_api_key"] == "cl-secret-4"
+    assert auth["chainlink_api_key"] == "cl-secret-4"
+    assert "chainlink_api_key" not in auth["auth"]
 
     sub = polybolt_twap_subscribe_frame(
         [Asset.BTC, Asset.ETH, Asset.SOL, Asset.XRP], window_seconds=60

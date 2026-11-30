@@ -268,13 +268,19 @@ class ChainlinkTwapCollector:
                     exc.close_code, error_code=exc.error_code, attempt=attempt
                 )
                 self._last_error = decision.reason
+                fatal_status = (
+                    "CONFIG_FATAL"
+                    if decision.reason.startswith("POLYBOLT_CONFIG_FATAL")
+                    else "AUTH_FATAL"
+                )
                 for state in self._asset_state.values():
                     state.last_error = decision.reason
-                    state.subscription_status = "AUTH_FATAL" if decision.fatal else "ERROR"
-                    state.reconnect_count += 1
+                    state.subscription_status = fatal_status if decision.fatal else "ERROR"
+                    if not decision.fatal:
+                        state.reconnect_count += 1
                 if decision.fatal:
                     self._auth_fatal = True
-                    self._subscription_status = "AUTH_FATAL"
+                    self._subscription_status = fatal_status
                     return
                 attempt += 1
                 if not stop_event.is_set():
@@ -310,10 +316,16 @@ class ChainlinkTwapCollector:
             if ctrl.op == "error":
                 self._last_error = f"POLYBOLT_ERROR:{ctrl.error_code}"
                 if ctrl.fatal:
+                    decision = polybolt_reconnect_decision(None, error_code=ctrl.error_code)
+                    fatal_status = (
+                        "CONFIG_FATAL"
+                        if decision.reason.startswith("POLYBOLT_CONFIG_FATAL")
+                        else "AUTH_FATAL"
+                    )
                     self._auth_fatal = True
-                    self._subscription_status = "AUTH_FATAL"
+                    self._subscription_status = fatal_status
                     for state in self._asset_state.values():
-                        state.subscription_status = "AUTH_FATAL"
+                        state.subscription_status = fatal_status
                         state.last_error = self._last_error
                 raise PolyBoltConnectionError(
                     ctrl.error_message or ctrl.error_code or "PolyBolt error",

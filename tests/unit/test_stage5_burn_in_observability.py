@@ -192,6 +192,8 @@ def _seed_settled_trades(
             payload["model_artifact_checksum"] = artifact_checksum
             payload["selected_checkpoint"] = 60
             payload["checkpoint_tolerance_seconds"] = 12.0
+            payload["decision_at"] = ts.isoformat()
+            payload["window_end"] = (ts + timedelta(seconds=60)).isoformat()
             payload["decision_policy"] = {
                 "min_net_edge": "0.03",
                 "uncertainty_buffer": "0.01",

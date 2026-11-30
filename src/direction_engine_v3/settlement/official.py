@@ -157,11 +157,12 @@ class DirectionalCheckpointLabeler:
     async def run_once(self) -> dict[str, object]:
         now = self._clock.utc_now()
         existing_tasks = self._paper.latest_corpus_label_tasks_by_condition()
+        condition_attempt_totals = self._paper.corpus_label_attempt_totals_by_condition()
         terminal_states = {"LABELED", "TERMINAL_VOID", "TERMINAL_INVALID", "QUARANTINED"}
         excluded_condition_ids: set[str] = set()
         attempt_counts: dict[str, int] = {}
         for cid, task in existing_tasks.items():
-            attempt_counts[cid] = task.attempt_count
+            attempt_counts[cid] = max(task.attempt_count, condition_attempt_totals.get(cid, 0))
             if task.state in terminal_states or (
                 task.next_attempt_at is not None and task.next_attempt_at > now
             ):
@@ -181,11 +182,14 @@ class DirectionalCheckpointLabeler:
         for candidate in candidates:
             attempted += 1
             prev_task = existing_tasks.get(candidate.condition_id)
+            prior_cond_attempts = attempt_counts.get(candidate.condition_id, 0)
             if candidate.window_end is None or candidate.market_id is None:
                 blocked += 1
                 reason = "CORPUS_LABEL_BLOCKED:IDENTITY_INCOMPLETE"
                 errors.append(f"{candidate.condition_id}:{reason}")
-                state, next_at = _retry_backoff_decision(prev_task, now)
+                state, next_at = _retry_backoff_decision(
+                    prev_task, now, prior_condition_attempts=prior_cond_attempts
+                )
                 if state == "QUARANTINED":
                     quarantined += 1
                 self._record_label_task(
@@ -210,6 +214,7 @@ class DirectionalCheckpointLabeler:
                         if candidate.window_end is not None
                         else None,
                         "unlabeled_row_count": candidate.unlabeled_row_count,
+                        "condition_total_attempts": prior_cond_attempts + 1,
                         "real_order_submission": False,
                     },
                 )
@@ -240,6 +245,7 @@ class DirectionalCheckpointLabeler:
                         "market_id": candidate.market_id,
                         "window_end": candidate.window_end.isoformat(),
                         "unlabeled_row_count": candidate.unlabeled_row_count,
+                        "condition_total_attempts": prior_cond_attempts + 1,
                         "real_order_submission": False,
                     },
                 )
@@ -255,7 +261,9 @@ class DirectionalCheckpointLabeler:
                 blocked += 1
                 reason = f"CORPUS_LABEL_BLOCKED:{type(exc).__name__}"
                 errors.append(f"{candidate.condition_id}:{type(exc).__name__}")
-                state, next_at = _retry_backoff_decision(prev_task, now)
+                state, next_at = _retry_backoff_decision(
+                    prev_task, now, prior_condition_attempts=prior_cond_attempts
+                )
                 if state == "QUARANTINED":
                     quarantined += 1
                 self._record_label_task(
@@ -271,13 +279,21 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=next_at,
-                    payload={"error": _safe_error_text(exc), "real_order_submission": False},
+                    payload={
+                        "error": _safe_error_text(exc),
+                        "condition_total_attempts": prior_cond_attempts + 1,
+                        "real_order_submission": False,
+                    },
                 )
                 continue
             if result.status is OfficialSettlementStatus.SETTLEMENT_PENDING:
                 waiting += 1
                 state, next_at = _retry_backoff_decision(
-                    prev_task, now, retry_state="PENDING", max_attempts=12
+                    prev_task,
+                    now,
+                    retry_state="PENDING",
+                    max_attempts=12,
+                    prior_condition_attempts=prior_cond_attempts,
                 )
                 if state == "QUARANTINED":
                     quarantined += 1
@@ -288,7 +304,8 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=result.reason,
                     next_attempt_at=next_at,
-                    payload=_label_task_payload(candidate, result),
+                    payload=_label_task_payload(candidate, result)
+                    | {"condition_total_attempts": prior_cond_attempts + 1},
                 )
                 continue
             if result.status is OfficialSettlementStatus.VOID:
@@ -303,7 +320,8 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=None,
-                    payload=_label_task_payload(candidate, result),
+                    payload=_label_task_payload(candidate, result)
+                    | {"condition_total_attempts": prior_cond_attempts + 1},
                 )
                 continue
             if (
@@ -322,12 +340,15 @@ class DirectionalCheckpointLabeler:
                         now=now,
                         reason=reason,
                         next_attempt_at=None,
-                        payload=_label_task_payload(candidate, result),
+                        payload=_label_task_payload(candidate, result)
+                        | {"condition_total_attempts": prior_cond_attempts + 1},
                     )
                     continue
                 reason = f"CORPUS_LABEL_BLOCKED:{result.reason}"
                 errors.append(f"{candidate.condition_id}:{result.reason}")
-                state, next_at = _retry_backoff_decision(prev_task, now)
+                state, next_at = _retry_backoff_decision(
+                    prev_task, now, prior_condition_attempts=prior_cond_attempts
+                )
                 if state == "QUARANTINED":
                     quarantined += 1
                 self._record_label_task(
@@ -337,14 +358,17 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=next_at,
-                    payload=_label_task_payload(candidate, result),
+                    payload=_label_task_payload(candidate, result)
+                    | {"condition_total_attempts": prior_cond_attempts + 1},
                 )
                 continue
             if result.resolved_at is None:
                 blocked += 1
                 reason = "CORPUS_LABEL_BLOCKED:RESOLUTION_TIME_UNAVAILABLE"
                 errors.append(f"{candidate.condition_id}:{reason}")
-                state, next_at = _retry_backoff_decision(prev_task, now)
+                state, next_at = _retry_backoff_decision(
+                    prev_task, now, prior_condition_attempts=prior_cond_attempts
+                )
                 if state == "QUARANTINED":
                     quarantined += 1
                 self._record_label_task(
@@ -354,7 +378,8 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=next_at,
-                    payload=_label_task_payload(candidate, result),
+                    payload=_label_task_payload(candidate, result)
+                    | {"condition_total_attempts": prior_cond_attempts + 1},
                 )
                 continue
             try:
@@ -377,7 +402,9 @@ class DirectionalCheckpointLabeler:
                     next_at = None
                     quarantined += 1
                 else:
-                    state, next_at = _retry_backoff_decision(prev_task, now)
+                    state, next_at = _retry_backoff_decision(
+                        prev_task, now, prior_condition_attempts=prior_cond_attempts
+                    )
                     if state == "QUARANTINED":
                         quarantined += 1
                 errors.append(f"{candidate.condition_id}:{reason}")
@@ -389,7 +416,10 @@ class DirectionalCheckpointLabeler:
                     reason=reason,
                     next_attempt_at=next_at,
                     payload=_label_task_payload(candidate, result)
-                    | {"error": _safe_error_text(exc)},
+                    | {
+                        "error": _safe_error_text(exc),
+                        "condition_total_attempts": prior_cond_attempts + 1,
+                    },
                 )
                 continue
             if attached == 0 and candidate.unlabeled_row_count > 0:
@@ -405,7 +435,11 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=None,
-                    payload=_label_task_payload(candidate, result) | {"rows_attached": 0},
+                    payload=_label_task_payload(candidate, result)
+                    | {
+                        "rows_attached": 0,
+                        "condition_total_attempts": prior_cond_attempts + 1,
+                    },
                 )
                 continue
             resolved += 1
@@ -421,7 +455,11 @@ class DirectionalCheckpointLabeler:
                 state="LABELED",
                 now=now,
                 reason="CORPUS_LABEL_ATTACHED",
-                payload=_label_task_payload(candidate, result) | {"rows_attached": attached},
+                payload=_label_task_payload(candidate, result)
+                | {
+                    "rows_attached": attached,
+                    "condition_total_attempts": prior_cond_attempts + 1,
+                },
                 next_attempt_at=None,
             )
         return {
@@ -479,8 +517,10 @@ def _retry_backoff_decision(
     *,
     retry_state: str = "BLOCKED_RETRYABLE",
     max_attempts: int = 6,
+    prior_condition_attempts: int = 0,
 ) -> tuple[str, datetime | None]:
-    prev_attempts = int(getattr(previous, "attempt_count", 0) or 0)
+    row_attempts = int(getattr(previous, "attempt_count", 0) or 0)
+    prev_attempts = max(row_attempts, max(0, int(prior_condition_attempts)))
     next_attempts = prev_attempts + 1
     if next_attempts >= max_attempts:
         return "QUARANTINED", None
