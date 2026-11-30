@@ -20,6 +20,8 @@ from direction_engine_v3.storage.paper import (
     PaperTradeSnapshot,
     SQLitePaperRepository,
     StoredExecution,
+    _verify_matching_trade_payload_economics,
+    _verify_trade_payload_against_execution_payload,
 )
 
 _ZERO = Decimal("0")
@@ -123,6 +125,16 @@ class PaperGateway:
             ledger_reconciled=ledger_reconciled,
         )
         if existing is not None:
+            _verify_matching_retry_evidence(existing, plan, evidence)
+        _verify_trade_payload_consistent_with_execution(
+            plan=plan,
+            result=result,
+            strategy=strategy,
+            condition_id=condition_id,
+            side=side,
+            trade_payload=trade_payload,
+        )
+        if existing is not None:
             existing_trade = self._repository.trade_by_id(plan.idempotency_key)
             if existing_trade is not None:
                 _verify_matching_trade_snapshot(
@@ -133,6 +145,7 @@ class PaperGateway:
                     horizon=horizon,
                     condition_id=condition_id,
                     side=side,
+                    trade_payload=trade_payload,
                 )
                 return existing, existing_trade
         status = "OPEN" if result.fills else "ACKNOWLEDGED"
@@ -415,6 +428,67 @@ def _verify_matching_retry_plan(stored: StoredExecution, plan: ExecutionPlan) ->
             )
 
 
+def _verify_matching_retry_evidence(
+    restored: PaperExecutionResult,
+    plan: ExecutionPlan,
+    evidence: tuple[PaperFillEvidence, ...],
+) -> None:
+    """Fail closed when retry fill evidence conflicts with the stored execution result."""
+
+    by_id = {item.client_order_id: item for item in evidence}
+    if len(by_id) != len(evidence):
+        raise ValueError("fill evidence client IDs must be unique")
+    expected_ids = {intent.client_order_id for intent in plan.intents}
+    if set(by_id) != expected_ids:
+        raise ValueError(
+            f"conflicting retry fill evidence client IDs for "
+            f"idempotency_key={plan.idempotency_key!r}"
+        )
+    fills_by_cid = {fill.client_order_id: fill for fill in restored.fills}
+    for order in restored.orders:
+        item = by_id[order.client_order_id]
+        if item.filled_quantity != order.filled_quantity:
+            raise ValueError(
+                f"conflicting retry fill evidence quantity for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        if item.average_price != order.average_fill_price:
+            raise ValueError(
+                f"conflicting retry fill evidence price for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        stored_fill = fills_by_cid.get(order.client_order_id)
+        if stored_fill is not None and item.fee != stored_fill.fee:
+            raise ValueError(
+                f"conflicting retry fill evidence fee for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+        if stored_fill is None and item.filled_quantity != _ZERO:
+            raise ValueError(
+                f"conflicting retry fill evidence fill status for "
+                f"idempotency_key={plan.idempotency_key!r}"
+            )
+
+
+def _verify_trade_payload_consistent_with_execution(
+    *,
+    plan: ExecutionPlan,
+    result: PaperExecutionResult,
+    strategy: str,
+    condition_id: str,
+    side: str,
+    trade_payload: Mapping[str, object],
+) -> None:
+    _verify_trade_payload_against_execution_payload(
+        {"plan": asdict(plan), "result": asdict(result)},
+        strategy=strategy,
+        condition_id=condition_id,
+        side=side,
+        trade_payload=trade_payload,
+        idempotency_key=plan.idempotency_key,
+    )
+
+
 def _verify_matching_trade_snapshot(
     existing_trade: PaperTradeSnapshot,
     *,
@@ -424,6 +498,7 @@ def _verify_matching_trade_snapshot(
     horizon: str,
     condition_id: str,
     side: str,
+    trade_payload: Mapping[str, object] | None = None,
 ) -> None:
     expected = (decision_id, strategy, asset, horizon, condition_id, side)
     actual = (
@@ -437,4 +512,10 @@ def _verify_matching_trade_snapshot(
     if actual != expected:
         raise ValueError(
             f"conflicting retry trade metadata for trade_id={existing_trade.trade_id!r}"
+        )
+    if trade_payload is not None:
+        _verify_matching_trade_payload_economics(
+            existing_trade.payload,
+            trade_payload,
+            trade_id=existing_trade.trade_id,
         )

@@ -525,6 +525,7 @@ class SQLitePaperRepository:
                 "SELECT plan_id, payload_json FROM paper_executions WHERE idempotency_key=?",
                 (idempotency_key,),
             ).fetchone()
+            authoritative_exec_payload: Mapping[str, object] = exec_dict
             if existing_exec_row is not None:
                 existing_plan_id = str(existing_exec_row[0])
                 if existing_plan_id != plan_id:
@@ -533,6 +534,8 @@ class SQLitePaperRepository:
                         f"stored plan_id={existing_plan_id!r} != incoming plan_id={plan_id!r}"
                     )
                 existing_payload = json.loads(str(existing_exec_row[1]))
+                if isinstance(existing_payload, dict):
+                    authoritative_exec_payload = existing_payload
                 stored_plan_obj = (
                     existing_payload.get("plan") if isinstance(existing_payload, dict) else None
                 )
@@ -545,17 +548,32 @@ class SQLitePaperRepository:
                     raise ValueError(
                         f"conflicting execution plan retry for idempotency_key={idempotency_key!r}"
                     )
+            _verify_trade_payload_against_execution_payload(
+                authoritative_exec_payload,
+                strategy=strategy,
+                condition_id=condition_id,
+                side=side,
+                trade_payload=trade_dict,
+                idempotency_key=idempotency_key,
+            )
             existing_trade_row = connection.execute(
-                "SELECT decision_id, strategy, asset, horizon, condition_id, side "
+                "SELECT decision_id, strategy, asset, horizon, condition_id, side, payload_json "
                 "FROM paper_trade_snapshots WHERE trade_id=?",
                 (trade_id,),
             ).fetchone()
             if existing_trade_row is not None:
                 expected_trade_sig = (decision_id, strategy, asset, horizon, condition_id, side)
-                actual_trade_sig = tuple(str(col) for col in existing_trade_row)
+                actual_trade_sig = tuple(str(col) for col in existing_trade_row[:6])
                 if actual_trade_sig != expected_trade_sig:
                     raise ValueError(
                         f"conflicting trade snapshot retry for trade_id={trade_id!r}"
+                    )
+                stored_trade_payload = json.loads(str(existing_trade_row[6]))
+                if isinstance(stored_trade_payload, dict):
+                    _verify_matching_trade_payload_economics(
+                        stored_trade_payload,
+                        trade_dict,
+                        trade_id=trade_id,
                     )
             connection.execute(
                 "INSERT OR IGNORE INTO paper_executions VALUES (?,?,?,?)",
@@ -2348,3 +2366,230 @@ def _execution_plan_signature(
                 )
             )
     return (decision_id, risk_decision_id, mode, tuple(intents_sig))
+
+
+def _parse_strict_decimal(name: str, raw: object) -> Decimal:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid trade payload {name}: boolean is not a decimal")
+    try:
+        value = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except Exception as exc:
+        raise ValueError(f"invalid trade payload {name}: {raw!r}") from exc
+    if not value.is_finite():
+        raise ValueError(f"invalid trade payload {name}: must be finite")
+    return value
+
+
+def _verify_trade_payload_against_execution_payload(
+    execution_payload: Mapping[str, object],
+    *,
+    strategy: str,
+    condition_id: str,
+    side: str,
+    trade_payload: Mapping[str, object],
+    idempotency_key: str,
+) -> None:
+    """Fail closed when trade_payload economics/identity conflict with authoritative execution."""
+
+    normalized_exec = _jsonable(dict(execution_payload))
+    if not isinstance(normalized_exec, dict):
+        return
+    plan_obj = normalized_exec.get("plan")
+    if isinstance(plan_obj, dict):
+        intents_raw = plan_obj.get("intents")
+        if isinstance(intents_raw, list) and intents_raw:
+            intent_strategies = {
+                str(item.get("strategy"))
+                for item in intents_raw
+                if isinstance(item, dict) and item.get("strategy") is not None
+            }
+            if intent_strategies and intent_strategies != {strategy}:
+                raise ValueError(
+                    f"conflicting trade payload strategy={strategy!r} for "
+                    f"idempotency_key={idempotency_key!r}"
+                )
+            intent_markets = {
+                str(item.get("market_id"))
+                for item in intents_raw
+                if isinstance(item, dict) and item.get("market_id") is not None
+            }
+            payload_market = trade_payload.get("market_id")
+            if (
+                payload_market is not None
+                and intent_markets
+                and str(payload_market) not in intent_markets
+            ):
+                raise ValueError(
+                    f"conflicting trade payload market_id={payload_market!r} for "
+                    f"idempotency_key={idempotency_key!r}"
+                )
+
+    payload_cond = trade_payload.get("condition_id")
+    if payload_cond is not None and str(payload_cond) != condition_id:
+        raise ValueError(
+            f"conflicting trade payload condition_id={payload_cond!r} != {condition_id!r} "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+    payload_side = trade_payload.get("side")
+    if payload_side is not None and str(payload_side) != side:
+        raise ValueError(
+            f"conflicting trade payload side={payload_side!r} != {side!r} "
+            f"for idempotency_key={idempotency_key!r}"
+        )
+
+    result_obj = normalized_exec.get("result")
+    if not isinstance(result_obj, dict):
+        return
+    fills_raw = result_obj.get("fills")
+    if not isinstance(fills_raw, list):
+        return
+
+    parsed_fills: list[tuple[Decimal, Decimal, Decimal]] = []
+    for item in fills_raw:
+        if not isinstance(item, dict):
+            continue
+        qty = _parse_strict_decimal("fill.quantity", item.get("quantity"))
+        px = _parse_strict_decimal("fill.price", item.get("price"))
+        fee = _parse_strict_decimal("fill.fee", item.get("fee"))
+        parsed_fills.append((qty, px, fee))
+
+    zero = Decimal("0")
+    qty_tol = Decimal("1e-9")
+    cost_tol = Decimal("1e-6")
+
+    if not parsed_fills:
+        expected_shares = zero
+    elif len(parsed_fills) == 1:
+        expected_shares = parsed_fills[0][0]
+    else:
+        first_qty = parsed_fills[0][0]
+        if all(abs(item[0] - first_qty) <= qty_tol for item in parsed_fills):
+            expected_shares = first_qty
+        else:
+            expected_shares = sum((item[0] for item in parsed_fills), zero)
+
+    for share_key in ("shares", "filled_shares"):
+        if share_key in trade_payload and trade_payload[share_key] is not None:
+            reported_shares = _parse_strict_decimal(share_key, trade_payload[share_key])
+            if abs(reported_shares - expected_shares) > qty_tol:
+                raise ValueError(
+                    f"conflicting trade payload {share_key}={reported_shares} != "
+                    f"executed shares={expected_shares} for idempotency_key={idempotency_key!r}"
+                )
+
+    if len(parsed_fills) == 2:
+        for leg_idx, leg_key in ((0, "up_shares"), (1, "down_shares")):
+            if leg_key in trade_payload and trade_payload[leg_key] is not None:
+                leg_shares = _parse_strict_decimal(leg_key, trade_payload[leg_key])
+                if abs(leg_shares - parsed_fills[leg_idx][0]) > qty_tol:
+                    raise ValueError(
+                        f"conflicting trade payload {leg_key}={leg_shares} != "
+                        f"executed leg shares={parsed_fills[leg_idx][0]} "
+                        f"for idempotency_key={idempotency_key!r}"
+                    )
+
+    gross = sum((qty * px for qty, px, _ in parsed_fills), zero)
+    total_fee = sum((fee for _, _, fee in parsed_fills), zero)
+    direct_fill_cost = gross + total_fee
+
+    if "fee" in trade_payload and trade_payload["fee"] is not None:
+        reported_fee = _parse_strict_decimal("fee", trade_payload["fee"])
+        if abs(reported_fee - total_fee) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload fee={reported_fee} != executed fee={total_fee} "
+                f"for idempotency_key={idempotency_key!r}"
+            )
+
+    cost_values: list[tuple[str, Decimal]] = []
+    for cost_key in ("stake", "cost_basis_usdc", "cost_basis"):
+        if cost_key in trade_payload and trade_payload[cost_key] is not None:
+            parsed_cost = _parse_strict_decimal(cost_key, trade_payload[cost_key])
+            if parsed_cost < zero:
+                raise ValueError(
+                    f"conflicting negative trade payload {cost_key}={parsed_cost} "
+                    f"for idempotency_key={idempotency_key!r}"
+                )
+            cost_values.append((cost_key, parsed_cost))
+
+    if not cost_values:
+        return
+
+    first_cost_key, agreed_cost = cost_values[0]
+    for other_key, other_val in cost_values[1:]:
+        if abs(other_val - agreed_cost) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} != "
+                f"{other_key}={other_val} for idempotency_key={idempotency_key!r}"
+            )
+
+    if not parsed_fills:
+        if abs(agreed_cost) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} for unfilled "
+                f"execution idempotency_key={idempotency_key!r}"
+            )
+        return
+
+    if "executable_cost" in trade_payload and trade_payload["executable_cost"] is not None:
+        exec_cost = _parse_strict_decimal("executable_cost", trade_payload["executable_cost"])
+        expected_buffered = exec_cost * expected_shares
+        max_allowed = (
+            direct_fill_cost
+            + gross * Decimal("0.002")
+            + total_fee * Decimal("0.10")
+            + cost_tol
+        )
+        if (
+            abs(agreed_cost - expected_buffered) > cost_tol
+            or agreed_cost < direct_fill_cost - cost_tol
+            or agreed_cost > max_allowed
+        ):
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} vs "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+    elif "slippage" in trade_payload and trade_payload["slippage"] is not None:
+        slippage = _parse_strict_decimal("slippage", trade_payload["slippage"])
+        max_slippage = gross * Decimal("0.002") + cost_tol
+        max_allowed = direct_fill_cost + slippage + total_fee * Decimal("0.05") + cost_tol
+        if (
+            slippage < zero
+            or slippage > max_slippage
+            or agreed_cost < direct_fill_cost - cost_tol
+            or agreed_cost > max_allowed
+        ):
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} vs "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+    else:
+        if abs(agreed_cost - direct_fill_cost) > cost_tol:
+            raise ValueError(
+                f"conflicting trade payload {first_cost_key}={agreed_cost} != "
+                f"executed cost={direct_fill_cost} for idempotency_key={idempotency_key!r}"
+            )
+
+
+def _verify_matching_trade_payload_economics(
+    stored_payload: Mapping[str, object],
+    incoming_payload: Mapping[str, object],
+    *,
+    trade_id: str,
+) -> None:
+    """Fail closed when duplicate retry passes conflicting shares/stake/cost_basis."""
+
+    tol = Decimal("1e-6")
+    for key in ("shares", "filled_shares", "stake", "cost_basis_usdc", "cost_basis", "fee"):
+        if (
+            key in stored_payload
+            and stored_payload[key] is not None
+            and key in incoming_payload
+            and incoming_payload[key] is not None
+        ):
+            stored_val = _parse_strict_decimal(key, stored_payload[key])
+            incoming_val = _parse_strict_decimal(key, incoming_payload[key])
+            if abs(stored_val - incoming_val) > tol:
+                raise ValueError(
+                    f"conflicting retry trade payload {key}={incoming_val} != "
+                    f"stored {key}={stored_val} for trade_id={trade_id!r}"
+                )

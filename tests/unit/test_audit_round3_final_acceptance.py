@@ -386,19 +386,21 @@ def test_f15_condition_level_retry_budget_quarantines_across_changing_evidence_h
             horizon: Horizon,
             expected_market_id: str | None = None,
         ) -> OfficialSettlementResult:
-            del asset, horizon, expected_market_id
             self.calls += 1
             return OfficialSettlementResult(
-                condition_id=condition_id,
                 status=OfficialSettlementStatus.SETTLEMENT_BLOCKED,
+                market_id=expected_market_id or "mkt-f15-rot",
+                condition_id=condition_id,
+                asset=asset,
+                horizon=horizon,
                 winning_side=None,
+                settlement_source_kind="OFFICIAL",
                 source="GAMMA_CLOB_RECONCILED",
-                source_kind="OFFICIAL",
                 resolved_at=None,
                 observed_at=clock.utc_now(),
                 evidence_hash=f"rotating-evidence-hash-{self.calls}",
                 reason=f"CLOB_TRANSIENT_FAILURE_{self.calls}",
-                payload={"attempt": self.calls},
+                evidence={"attempt": self.calls},
             )
 
     clock = _ManualClock(T0)
@@ -412,12 +414,22 @@ def test_f15_condition_level_retry_budget_quarantines_across_changing_evidence_h
     )
 
     async def _run() -> None:
+        import sqlite3
+
         for expected_attempt in range(1, 7):
             summary = await labeler.run_once()
             assert summary["corpus_label_conditions_attempted"] == 1
+            assert "TypeError" not in str(summary.get("last_label_error") or "")
             totals = paper.corpus_label_attempt_totals_by_condition()
             assert totals[cond_id] == expected_attempt
             latest = paper.latest_corpus_label_tasks_by_condition()[cond_id]
+            assert latest.evidence_hash == f"rotating-evidence-hash-{expected_attempt}"
+            assert (
+                latest.last_reason
+                == f"CORPUS_LABEL_BLOCKED:CLOB_TRANSIENT_FAILURE_{expected_attempt}"
+            )
+            assert "TypeError" not in latest.last_reason
+            assert latest.attempt_count == 1
             if expected_attempt < 6:
                 assert latest.state == "BLOCKED_RETRYABLE"
                 assert summary["corpus_label_conditions_quarantined"] == 0
@@ -427,6 +439,20 @@ def test_f15_condition_level_retry_budget_quarantines_across_changing_evidence_h
                 assert latest.state == "QUARANTINED"
                 assert latest.next_attempt_at is None
                 assert summary["corpus_label_conditions_quarantined"] == 1
+
+        # Verify directly in SQLite that 6 distinct rotating evidence hashes were persisted
+        with sqlite3.connect(tmp_path / "paper.sqlite3") as conn:
+            rows = conn.execute(
+                "SELECT evidence_hash, attempt_count, state, last_reason "
+                "FROM paper_corpus_label_tasks WHERE condition_id=? "
+                "ORDER BY last_attempt_at ASC",
+                (cond_id,),
+            ).fetchall()
+        assert len(rows) == 6
+        assert [row[0] for row in rows] == [f"rotating-evidence-hash-{i}" for i in range(1, 7)]
+        assert sum(int(row[1]) for row in rows) == 6
+        assert all("TypeError" not in str(row[3]) for row in rows)
+        assert rows[-1][2] == "QUARANTINED"
 
         # Pass 7: quarantined condition MUST NOT be retried even far in the future
         clock.advance(timedelta(days=1))
@@ -898,10 +924,98 @@ def test_followup_legacy_orphan_execution_rejects_conflicting_retry_fail_closed(
         )
     assert repo.trade_by_id("idem-orphan-1") is None
 
+    # Conflict 4: SAME plan and SAME fill evidence, conflicting trade_payload shares -> FAIL CLOSED
+    orig_evidence = _make_evidence(orig_plan)
+    for bad_label, bad_payload in (
+        ("shares", {"shares": "10", "stake": "2.01", "cost_basis_usdc": "2.01"}),
+        ("filled_shares", {"filled_shares": "3", "stake": "2.01", "cost_basis_usdc": "2.01"}),
+        ("stake", {"shares": "5", "stake": "9.99", "cost_basis_usdc": "9.99"}),
+        ("cost_basis_usdc", {"shares": "5", "cost_basis_usdc": "1.00"}),
+        ("cost_basis", {"shares": "5", "cost_basis": "5.50"}),
+        ("stake_vs_cost_basis", {"shares": "5", "stake": "2.01", "cost_basis_usdc": "2.50"}),
+        ("fee", {"shares": "5", "stake": "2.01", "cost_basis_usdc": "2.01", "fee": "0.50"}),
+    ):
+        with pytest.raises(ValueError, match="conflicting trade payload"):
+            gateway.execute_with_trade_snapshot(
+                orig_plan,
+                orig_evidence,
+                now=T0,
+                kill_switch_active=False,
+                ledger_reconciled=True,
+                strategy="DIRECTIONAL_EDGE",
+                asset="BTC",
+                horizon="5m",
+                condition_id="cond-orphan-1",
+                side="UP",
+                trade_payload={**bad_payload, "real_order_submission": False},
+                observed_at=T0,
+            )
+        assert repo.trade_by_id("idem-orphan-1") is None, f"orphan repaired on bad {bad_label}"
+
+    # Conflict 5: SAME plan, conflicting fill evidence -> FAIL CLOSED
+    bad_evidence = (
+        PaperFillEvidence(
+            client_order_id=orig_plan.intents[0].client_order_id,
+            filled_quantity=Decimal("5"),
+            average_price=Decimal("0.60"),
+            fee=Decimal("0.01"),
+            source_ts=T0,
+            recv_ts=T0,
+        ),
+    )
+    with pytest.raises(ValueError, match="conflicting retry fill evidence"):
+        gateway.execute_with_trade_snapshot(
+            orig_plan,
+            bad_evidence,
+            now=T0,
+            kill_switch_active=False,
+            ledger_reconciled=True,
+            strategy="DIRECTIONAL_EDGE",
+            asset="BTC",
+            horizon="5m",
+            condition_id="cond-orphan-1",
+            side="UP",
+            trade_payload={
+                "shares": "5",
+                "stake": "2.01",
+                "cost_basis_usdc": "2.01",
+                "real_order_submission": False,
+            },
+            observed_at=T0,
+        )
+    assert repo.trade_by_id("idem-orphan-1") is None
+
+    # Conflict 6: direct repository call with SAME plan_id/plan but conflicting shares/cost_basis
+    stored_orphan = repo.get("idem-orphan-1")
+    assert stored_orphan is not None
+    with pytest.raises(ValueError, match="conflicting trade payload"):
+        repo.save_execution_and_trade_snapshot_once(
+            idempotency_key="idem-orphan-1",
+            plan_id="plan-orig",
+            execution_payload=stored_orphan.payload,
+            recorded_at=T0,
+            trade_id="idem-orphan-1",
+            decision_id="dec-orig",
+            strategy="DIRECTIONAL_EDGE",
+            asset="BTC",
+            horizon="5m",
+            condition_id="cond-orphan-1",
+            side="UP",
+            status="OPEN",
+            trade_payload={
+                "shares": "12",
+                "stake": "8.00",
+                "cost_basis_usdc": "8.00",
+                "real_order_submission": False,
+            },
+            observed_at=T0,
+        )
+    assert repo.trade_by_id("idem-orphan-1") is None
+
     # Exact matching retry against legacy orphan -> allowed and cleanly repairs trade snapshot
     repaired_res, repaired_trade = gateway.execute_with_trade_snapshot(
         orig_plan,
-        _make_evidence(orig_plan),
+        orig_evidence,
         now=T0,
         kill_switch_active=False,
         ledger_reconciled=True,
@@ -910,10 +1024,40 @@ def test_followup_legacy_orphan_execution_rejects_conflicting_retry_fail_closed(
         horizon="5m",
         condition_id="cond-orphan-1",
         side="UP",
-        trade_payload={"real_order_submission": False},
+        trade_payload={
+            "shares": "5",
+            "stake": "2.01",
+            "cost_basis_usdc": "2.01",
+            "fee": "0.01",
+            "real_order_submission": False,
+        },
         observed_at=T0,
     )
     assert repaired_res.duplicate is True
     assert repaired_res.plan_id == "plan-orig"
     assert repaired_trade.trade_id == "idem-orphan-1"
+    assert repaired_trade.payload["shares"] == "5"
+    assert repaired_trade.payload["cost_basis_usdc"] == "2.01"
     assert repo.trade_by_id("idem-orphan-1") is not None
+
+    # Duplicate retry AFTER repair with conflicting cost_basis_usdc -> STILL fails closed!
+    with pytest.raises(ValueError, match="conflicting trade payload"):
+        gateway.execute_with_trade_snapshot(
+            orig_plan,
+            orig_evidence,
+            now=T0,
+            kill_switch_active=False,
+            ledger_reconciled=True,
+            strategy="DIRECTIONAL_EDGE",
+            asset="BTC",
+            horizon="5m",
+            condition_id="cond-orphan-1",
+            side="UP",
+            trade_payload={
+                "shares": "5",
+                "stake": "7.77",
+                "cost_basis_usdc": "7.77",
+                "real_order_submission": False,
+            },
+            observed_at=T0,
+        )
