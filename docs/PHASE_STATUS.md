@@ -393,9 +393,10 @@ local and VPS gates pass.
 - Canonical remediation log: [AUDIT_REMEDIATION.md](./AUDIT_REMEDIATION.md)
 - Audited baseline: `feat/stage1-5m-data-features` @ `b8f5239aff7ffbdab7c2a7f309198a217c2c02c2`
 - All 19 findings (`F01`–`F17`, `EXTRA-1`, `EXTRA-2`) independently confirmed and remediated
-  across five commits (`93c4fa5`, `239742c`, `585a077`, `2ad77ce`, `a06d527`).
+  across five initial waves (`93c4fa5`, `239742c`, `585a077`, `2ad77ce`, `a06d527`) plus
+  Round-2 residual counterexample hardening (`44672ba`, `604 passed, 1 skipped`).
 - Safety defaults unchanged: `APP_MODE=PAPER`, `LIVE_TRADING_ENABLED=False`,
   `real_order_submission=False`.
 - Live PolyBolt authenticated WS connectivity (`F17`) remains `BLOCKED` pending live CLOB L2
-  credentials/network validation; software remediation verification does NOT claim verified
+  + Chainlink API key validation; software remediation verification does NOT claim verified
   live market predictive edge or profitability.

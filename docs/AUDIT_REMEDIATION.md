@@ -223,13 +223,33 @@
 
 ---
 
-## 5. Verification Commands & Real Results
+## 5. Round-2 Independent Re-Audit Hardening (`44672baf5b9223a8b00e107f75944f769ecdee1c`)
 
-Executed on branch `fix/stage1-5-audit-remediation` at code commit `a06d527d61d496846d0657e4d7b95bb481b5e76d` (all 5 code waves committed; docs-only follow-up commit adds `docs/AUDIT_REMEDIATION.md` and updates `docs/PHASE_STATUS.md`):
+Following independent re-audit of commit `6cc5fdc`, 11 residual edge-case counterexamples and post-Nov 2026 official Polymarket contract changes were confirmed and closed in commit `44672ba` (verified by `tests/unit/test_audit_round2_remediation.py`):
+
+| ID | Residual Counterexample Closed in `44672ba` |
+|---|---|
+| `F01` | `BinanceLocalOrderBook.apply_snapshot` ignores delayed REST snapshots when already `SYNCHRONIZED` at a newer `last_update_id` (`101` cannot roll back to `100`; tracked via `stale_snapshots_ignored`). |
+| `F15` | `DirectionalCheckpointLabeler` separates `OfficialSettlementStatus.SETTLEMENT_BLOCKED` (transient `CLOB_CONDITION_NOT_FOUND` / `GAMMA_MARKET_ID_NOT_FOUND` -> exponential retry backoff) from genuine `OfficialSettlementStatus.VOID` (`TERMINAL_VOID`) and permanent missing `market_id` (`TERMINAL_INVALID`). |
+| `F04` | `five_minute_burn_in._audit_single_asset` now requires non-`None` `matched_clob_count > 0` and finite `0.30 <= clob_coverage <= 1.0`; missing or `NaN` CLOB coverage always fails closed (`INSUFFICIENT_EVIDENCE`). |
+| `F03` | `five_minute_burn_in._trade_attribution_exclusion_reason` validates `model_version`, `target_checkpoint_seconds`/`selected_checkpoint`, `checkpoint_tolerance_seconds`, and upper timestamp bounds `trade_ts <= report_now` and `settled_at <= report_now` (`CHECKPOINT_POLICY_MISMATCH`, `AFTER_REPORT_TIMESTAMP`, `SETTLED_AFTER_REPORT_TIMESTAMP`). |
+| `F05` | `ShadowDaemon._execute_directional_paper` aligns entry `max_book_age` with `_RISK_MAX_BOOK_AGE` (`15s`) and re-verifies book (`<= 15s`) and fee (`<= 30s`) freshness at `submitted_at` (`STALE_BOOK_OR_FEE_BEFORE_SUBMIT`); same submit-time freshness check added to `_execute_structural_paper`. |
+| `F08` | `ShadowDaemon._execute_directional_paper` re-verifies artifact `target_checkpoint_seconds ± checkpoint_tolerance_seconds` at both `entry_checked_at` and `submitted_at` (`CHECKPOINT_WINDOW_MISMATCH_BEFORE_SUBMIT`, blocking `47s < 48s`). |
+| `F16` | `SQLiteDirectionalCorpusRepository._accumulate_feature_quality`, `checkpoint_quality_report`, and `_is_training_ready_payload` check `generated_at <= observed_at` and `source_ts <= observed_at`, blocking `TRAINING_READY` (`DATA_INTEGRITY_BLOCKED`) whenever features are timestamped after `observed_at`. |
+| `EXTRA-1` | All offline evaluators (`five_minute_trainer.TwoSidedValuation`, `five_minute_burn_in._read_corpus_5m_stats`, `sol5m_go_no_go._extract_executable_cost`, `sol5m_prospective`, and `checkpoint_quality_report`) require explicit finite `fill_fraction == 1.0` (rejecting missing and `NaN` values). |
+| `F17` | `adapters/chainlink/polybolt.py` updated to the post-`2026-11-30T00:00:00Z` official PolyBolt schema: subscribe filter sends `"provider": "chainlink"` (replacing `"source"`), `PolyBoltCredentials` + `polybolt_auth_frame` require and send redacted `chainlink_api_key` (`POLYBOLT_CHAINLINK_API_KEY` / `CHAINLINK_API_KEY`), and frame parser validates `"provider"`/`"source"` agreement. Live authenticated WS connectivity remains `BLOCKED` in this offline sandbox without live credentials. |
+| `F02` | `adapters/polymarket/market_data.py` updated to the official post-`2026-11-20T23:59:00Z` Polymarket crypto fee schedule: `0.05` (`exponent=1`) for BTC 5m/15m, `0.01` (`exponent=1`) for all other crypto markets (ETH/SOL/XRP 5m/15m/1h and BTC 1h), failing closed (`MarketDataSchemaError`) if `asset` or `horizon` is omitted post-cutover; wired from `ShadowDaemon._parse_fee_rate`. |
+| `F10-SOL` | Replaced legacy mod-$2^{64}$ LCG `_lcg_next` in `evaluation/sol5m_go_no_go.py` with seedable `random.Random` circular moving block bootstrap (non-collapsing for power-of-2 sample sizes such as `n = 16`). |
+
+---
+
+## 6. Verification Commands & Real Results
+
+Executed on branch `fix/stage1-5-audit-remediation` at code commit `44672baf5b9223a8b00e107f75944f769ecdee1c` (docs-only follow-up commit updates `docs/AUDIT_REMEDIATION.md` and `docs/PHASE_STATUS.md`):
 
 - `bash -n deploy/aws/paper_deploy.sh` -> exit `0`
 - `python3 -m compileall -q src scripts tests` -> exit `0`
-- `python3 -m pytest -q --tb=short` -> `593 passed, 1 skipped in 215.53s (0:03:35)` (`1 skipped`: `tests/security/test_v3151_ssm_bridge.py:16`, Windows PowerShell-specific on Linux)
+- `python3 -m pytest -q --tb=short` -> `604 passed, 1 skipped in 225.95s (0:03:45)` (`1 skipped`: `tests/security/test_v3151_ssm_bridge.py:16`, Windows PowerShell-specific on Linux)
 - `python3 -m ruff check .` -> `All checks passed!`
 - `python3 -m mypy src` -> `Success: no issues found in 103 source files`
 - `git diff --check feat/stage1-5m-data-features..HEAD` -> exit `0` (clean)
