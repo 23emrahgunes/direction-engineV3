@@ -96,13 +96,13 @@ class TwoSidedValuation:
     @property
     def both_sides_priced(self) -> bool:
         if (
-            self.up_fill_fraction is not None
-            and self.up_fill_fraction < 1.0 - 1e-9
+            self.up_fill_fraction is None
+            or not (1.0 - 1e-9 <= self.up_fill_fraction <= 1.0 + 1e-9)
         ):
             return False
         if (
-            self.down_fill_fraction is not None
-            and self.down_fill_fraction < 1.0 - 1e-9
+            self.down_fill_fraction is None
+            or not (1.0 - 1e-9 <= self.down_fill_fraction <= 1.0 + 1e-9)
         ):
             return False
         return (

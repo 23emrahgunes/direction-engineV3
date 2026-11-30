@@ -189,23 +189,24 @@ def _prospective_rows(db_path: Path) -> list[dict[str, object]]:
         down_cost = row["down_executable_cost"]
         selected_cost = row["selected_side_executable_cost"]
         diagnostics = payload.get("pricing_diagnostics")
-        if isinstance(diagnostics, dict):
-            up_diag = diagnostics.get("up")
-            down_diag = diagnostics.get("down")
-            up_ff = _optional_fill_fraction(
-                up_diag.get("fill_fraction") if isinstance(up_diag, dict) else None
-            )
-            down_ff = _optional_fill_fraction(
-                down_diag.get("fill_fraction") if isinstance(down_diag, dict) else None
-            )
-            if up_ff is not None and up_ff < 1.0 - 1e-9:
-                up_cost = None
-                if row["predicted_side"] == "UP":
-                    selected_cost = None
-            if down_ff is not None and down_ff < 1.0 - 1e-9:
-                down_cost = None
-                if row["predicted_side"] == "DOWN":
-                    selected_cost = None
+        up_diag = diagnostics.get("up") if isinstance(diagnostics, dict) else None
+        down_diag = diagnostics.get("down") if isinstance(diagnostics, dict) else None
+        up_ff = _optional_fill_fraction(
+            up_diag.get("fill_fraction") if isinstance(up_diag, dict) else None
+        )
+        down_ff = _optional_fill_fraction(
+            down_diag.get("fill_fraction") if isinstance(down_diag, dict) else None
+        )
+        up_full = up_ff is not None and 1.0 - 1e-9 <= up_ff <= 1.0 + 1e-9
+        down_full = down_ff is not None and 1.0 - 1e-9 <= down_ff <= 1.0 + 1e-9
+        if not up_full:
+            up_cost = None
+            if row["predicted_side"] == "UP":
+                selected_cost = None
+        if not down_full:
+            down_cost = None
+            if row["predicted_side"] == "DOWN":
+                selected_cost = None
         result.append(
             {
                 "condition_id": row["condition_id"],

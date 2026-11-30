@@ -61,29 +61,44 @@ _MAX_VALUE_DIVERGENCE_RATIO: Final = Decimal("0.01")
 
 @dataclass(frozen=True, slots=True)
 class PolyBoltCredentials:
-    """CLOB L2 API credentials for PolyBolt v2 read-only authentication.
+    """CLOB L2 + Chainlink API credentials for PolyBolt v2 read-only authentication.
 
-    __repr__ and __str__ intentionally redact all secret fields.
+    Effective 2026-11-30T00:00:00Z, Chainlink-served PolyBolt subscriptions require
+    ``chainlink_api_key`` in the auth handshake alongside CLOB L2 credentials.
+    ``__repr__`` and ``__str__`` intentionally redact all secret fields.
     """
 
     api_key: str
     secret: str
     passphrase: str
+    chainlink_api_key: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("api_key", "secret", "passphrase"):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"PolyBolt {field_name} must be a non-empty string")
+        if self.chainlink_api_key is not None and (
+            not isinstance(self.chainlink_api_key, str) or not self.chainlink_api_key.strip()
+        ):
+            raise ValueError("PolyBolt chainlink_api_key must be a non-empty string when provided")
 
     def __repr__(self) -> str:
-        return "PolyBoltCredentials(api_key=<redacted>, secret=<redacted>, passphrase=<redacted>)"
+        return (
+            "PolyBoltCredentials(api_key=<redacted>, secret=<redacted>, "
+            "passphrase=<redacted>, chainlink_api_key=<redacted>)"
+        )
 
     def __str__(self) -> str:
         return self.__repr__()
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> PolyBoltCredentials | None:
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        require_chainlink_api_key: bool = True,
+    ) -> PolyBoltCredentials | None:
         """Load credentials from environment without logging or fabricating defaults."""
 
         source = os.environ if env is None else env
@@ -102,9 +117,21 @@ class PolyBoltCredentials:
             or source.get("POLYMARKET_API_PASSPHRASE")
             or ""
         ).strip()
+        chainlink_api_key = (
+            source.get("POLYBOLT_CHAINLINK_API_KEY")
+            or source.get("CHAINLINK_API_KEY")
+            or ""
+        ).strip()
         if not (api_key and secret and passphrase):
             return None
-        return cls(api_key=api_key, secret=secret, passphrase=passphrase)
+        if require_chainlink_api_key and not chainlink_api_key:
+            return None
+        return cls(
+            api_key=api_key,
+            secret=secret,
+            passphrase=passphrase,
+            chainlink_api_key=chainlink_api_key or None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,21 +223,31 @@ def polybolt_auth_frame(
     credentials: PolyBoltCredentials,
     *,
     rid: str = "a1",
+    require_chainlink_api_key: bool = True,
 ) -> dict[str, object]:
-    """Construct the documented PolyBolt v2 L2 auth frame."""
+    """Construct the documented PolyBolt v2 L2 auth frame (post-2026-11-30 schema)."""
 
     if not isinstance(credentials, PolyBoltCredentials):
         raise TypeError("credentials must be PolyBoltCredentials")
     if not rid or rid != rid.strip():
         raise ValueError("rid must be a non-empty trimmed string")
+    if require_chainlink_api_key and not (
+        credentials.chainlink_api_key and credentials.chainlink_api_key.strip()
+    ):
+        raise ValueError(
+            "PolyBolt Chainlink subscriptions require chainlink_api_key effective 2026-11-30T00:00Z"
+        )
+    auth_payload: dict[str, object] = {
+        "apiKey": credentials.api_key,
+        "secret": credentials.secret,
+        "passphrase": credentials.passphrase,
+    }
+    if credentials.chainlink_api_key is not None:
+        auth_payload["chainlink_api_key"] = credentials.chainlink_api_key
     return {
         "op": "auth",
         "rid": rid,
-        "auth": {
-            "apiKey": credentials.api_key,
-            "secret": credentials.secret,
-            "passphrase": credentials.passphrase,
-        },
+        "auth": auth_payload,
     }
 
 
@@ -246,7 +283,7 @@ def polybolt_twap_subscribe_frame(
                 "filter": {
                     "symbol": polybolt_symbol(asset),
                     "window_seconds": window_seconds,
-                    "source": "chainlink",
+                    "provider": "chainlink",
                 },
             }
         )
@@ -296,6 +333,22 @@ def parse_polybolt_control_frame(raw: object) -> PolyBoltControlMessage | None:
     raise MarketDataSchemaError(f"unsupported PolyBolt control op: {op!r}")
 
 
+def _extract_polybolt_provider(obj: Mapping[str, object], *, required: bool) -> str | None:
+    has_provider = "provider" in obj and obj.get("provider") is not None
+    has_source = "source" in obj and obj.get("source") is not None
+    if not has_provider and not has_source:
+        if required:
+            raise MarketDataSchemaError("PolyBolt TWAP payload requires provider/source")
+        return None
+    provider_val = require_str(obj, "provider").lower() if has_provider else None
+    source_val = require_str(obj, "source").lower() if has_source else None
+    if provider_val is not None and source_val is not None and provider_val != source_val:
+        raise MarketDataSchemaError(
+            f"PolyBolt TWAP provider/source conflict: {provider_val!r} != {source_val!r}"
+        )
+    return provider_val if provider_val is not None else source_val
+
+
 def parse_polybolt_twap_frame(
     raw: object,
     *,
@@ -330,7 +383,8 @@ def parse_polybolt_twap_frame(
     payload = require_object(envelope.get("payload"), "payload")
     symbol_raw = require_str(payload, "symbol")
     asset = _asset_from_polybolt_symbol(symbol_raw)
-    provider = require_str(payload, "source").lower()
+    provider = _extract_polybolt_provider(payload, required=True)
+    assert provider is not None
     if provider != required_provider.strip().lower():
         raise MarketDataSchemaError(
             f"PolyBolt TWAP provider mismatch: expected {required_provider!r}, got {provider!r}"
@@ -352,12 +406,11 @@ def parse_polybolt_twap_frame(
 
     twaps: list[ChainlinkTwap] = []
     for record in records:
-        if "source" in record:
-            item_provider = require_str(record, "source").lower()
-            if item_provider != required_provider.strip().lower():
-                raise MarketDataSchemaError(
-                    f"PolyBolt TWAP record provider mismatch: {item_provider!r}"
-                )
+        item_provider = _extract_polybolt_provider(record, required=False)
+        if item_provider is not None and item_provider != required_provider.strip().lower():
+            raise MarketDataSchemaError(
+                f"PolyBolt TWAP record provider mismatch: {item_provider!r}"
+            )
         source_ts = utc_from_milliseconds(require_int(record, "timestamp"))
         exact_price = _parse_exact_decimal_price(record)
         twaps.append(

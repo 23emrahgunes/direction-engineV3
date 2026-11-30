@@ -83,6 +83,8 @@ def _write_v2_artifact(
                 "brier_skill_vs_clob": brier_skill_vs_clob,
                 "logloss_delta_vs_clob": -0.06,
                 "realized_after_cost_ev": 0.09,
+                "matched_clob_count": 50,
+                "clob_coverage": 0.95,
             },
         },
         "go_no_go": {
@@ -121,6 +123,8 @@ def _seed_v2_corpus(repo: SQLiteDirectionalCorpusRepository, *, asset: Asset, co
                 "valuation_pricing": {
                     "up_all_in_cost": 0.52,
                     "down_all_in_cost": 0.50,
+                    "up_fill_fraction": 1.0,
+                    "down_fill_fraction": 1.0,
                     "implied_p_up_mid": 0.51,
                 }
             },
@@ -186,9 +190,13 @@ def _seed_settled_trades(
         }
         if artifact_checksum is not None:
             payload["model_artifact_checksum"] = artifact_checksum
+            payload["selected_checkpoint"] = 60
+            payload["checkpoint_tolerance_seconds"] = 12.0
             payload["decision_policy"] = {
                 "min_net_edge": "0.03",
                 "uncertainty_buffer": "0.01",
+                "target_checkpoint_seconds": "60",
+                "checkpoint_tolerance_seconds": "12.0",
             }
         if promotion_id is not None:
             payload["promotion_id"] = promotion_id

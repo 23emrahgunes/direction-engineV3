@@ -1055,7 +1055,7 @@ class SQLiteDirectionalCorpusRepository:
                 """
             ).fetchone()
             feature_rows = connection.execute(
-                "SELECT payload_json FROM directional_checkpoint_observations"
+                "SELECT observed_at, payload_json FROM directional_checkpoint_observations"
             ).fetchall()
             schema_rows = connection.execute(
                 """
@@ -1089,20 +1089,33 @@ class SQLiteDirectionalCorpusRepository:
         feature_counts: dict[str, int] = {}
         future_timestamp_violations = 0
         both_sides_priced_rows = 0
-        for (payload_raw,) in feature_rows:
+        for observed_raw, payload_raw in feature_rows:
+            row_observed_at = _optional_datetime(observed_raw)
             payload = json.loads(str(payload_raw))
             valuation = payload.get("valuation_pricing")
-            if (
-                isinstance(valuation, dict)
-                and valuation.get("up_all_in_cost") is not None
-                and valuation.get("down_all_in_cost") is not None
-            ):
-                both_sides_priced_rows += 1
+            if isinstance(valuation, dict):
+                up_ff = _optional_float(valuation.get("up_fill_fraction"))
+                down_ff = _optional_float(valuation.get("down_fill_fraction"))
+                if (
+                    up_ff is not None
+                    and down_ff is not None
+                    and 1.0 - 1e-9 <= up_ff <= 1.0 + 1e-9
+                    and 1.0 - 1e-9 <= down_ff <= 1.0 + 1e-9
+                    and valuation.get("up_all_in_cost") is not None
+                    and valuation.get("down_all_in_cost") is not None
+                ):
+                    both_sides_priced_rows += 1
             feature_vector = payload.get("feature_vector")
             if not isinstance(feature_vector, dict):
                 missing_counts["feature_vector"] = missing_counts.get("feature_vector", 0) + 1
                 continue
             generated_at = _optional_datetime(feature_vector.get("generated_at"))
+            if (
+                row_observed_at is not None
+                and generated_at is not None
+                and generated_at > row_observed_at
+            ):
+                future_timestamp_violations += 1
             features = feature_vector.get("features")
             if not isinstance(features, list):
                 missing_counts["features"] = missing_counts.get("features", 0) + 1
@@ -1115,7 +1128,10 @@ class SQLiteDirectionalCorpusRepository:
                 if item.get("value") is None:
                     missing_counts[name] = missing_counts.get(name, 0) + 1
                 source_ts = _optional_datetime(item.get("source_ts"))
-                if generated_at is not None and source_ts is not None and source_ts > generated_at:
+                if source_ts is not None and (
+                    (generated_at is not None and source_ts > generated_at)
+                    or (row_observed_at is not None and source_ts > row_observed_at)
+                ):
                     future_timestamp_violations += 1
         buckets = [
             {
@@ -1626,11 +1642,14 @@ class SQLiteDirectionalCorpusRepository:
             rows = connection.execute(query, params).fetchall()
         records: list[DirectionalTrainingRecord] = []
         for row in rows:
+            row_observed_at = _optional_datetime(row[2])
+            if row_observed_at is None:
+                continue
             payload = json.loads(str(row[3]))
             outcome = json.loads(str(row[4]))
             if not isinstance(payload, dict) or not isinstance(outcome, dict):
                 continue
-            if not _is_training_ready_payload(payload):
+            if not _is_training_ready_payload(payload, observed_at=row_observed_at):
                 continue
             if outcome.get("settlement_source_kind") != "OFFICIAL":
                 continue
@@ -1818,7 +1837,12 @@ def _accumulate_feature_quality(
             _int_field(bucket, "missing_required_feature_row_count") + 1
         )
         return
-    generated_at = _optional_datetime(feature_vector.get("generated_at")) or observed_at
+    raw_generated_at = _optional_datetime(feature_vector.get("generated_at"))
+    if raw_generated_at is not None and raw_generated_at > observed_at:
+        bucket["future_timestamp_violations"] = (
+            _int_field(bucket, "future_timestamp_violations") + 1
+        )
+    generated_at = raw_generated_at or observed_at
     required_features = _required_signal_features_for_version(
         feature_vector.get("feature_set_version")
     )
@@ -1895,7 +1919,7 @@ def _accumulate_feature_quality(
             bucket["invalid_source_timestamp_count"] = (
                 _int_field(bucket, "invalid_source_timestamp_count") + 1
             )
-        elif source_ts > generated_at:
+        elif source_ts > generated_at or source_ts > observed_at:
             bucket["future_timestamp_violations"] = (
                 _int_field(bucket, "future_timestamp_violations") + 1
             )
@@ -2184,7 +2208,11 @@ def _failing_feature_detail(name: str, stats_obj: object) -> dict[str, object]:
     }
 
 
-def _is_training_ready_payload(payload: Mapping[str, object]) -> bool:
+def _is_training_ready_payload(
+    payload: Mapping[str, object],
+    *,
+    observed_at: datetime | None = None,
+) -> bool:
     feature_vector = payload.get("feature_vector")
     if not isinstance(feature_vector, dict):
         return False
@@ -2196,6 +2224,8 @@ def _is_training_ready_payload(payload: Mapping[str, object]) -> bool:
         return False
     generated_at = _optional_datetime(feature_vector.get("generated_at"))
     if generated_at is None:
+        return False
+    if observed_at is not None and generated_at > observed_at:
         return False
     required_features = _required_signal_features_for_version(feature_set_version)
     names: set[str] = set()
@@ -2213,6 +2243,8 @@ def _is_training_ready_payload(payload: Mapping[str, object]) -> bool:
             return False
         source_ts = _optional_datetime(item.get("source_ts"))
         if source_ts is None or source_ts > generated_at:
+            return False
+        if observed_at is not None and source_ts > observed_at:
             return False
         names.add(name)
     if not required_features.issubset(names):

@@ -294,16 +294,23 @@ def test_f02_unknown_or_incompatible_fee_schemas_fail_closed() -> None:
 
 def test_f17_polybolt_credentials_redaction_and_handshake_frames() -> None:
     assert PolyBoltCredentials.from_env({}) is None
-    creds = PolyBoltCredentials(api_key="key-secret-1", secret="sec-secret-2", passphrase="pp-3")
+    creds = PolyBoltCredentials(
+        api_key="key-secret-1",
+        secret="sec-secret-2",
+        passphrase="pp-3",
+        chainlink_api_key="cl-secret-4",
+    )
     assert "key-secret-1" not in repr(creds)
     assert "sec-secret-2" not in repr(creds)
     assert "pp-3" not in str(creds)
+    assert "cl-secret-4" not in repr(creds)
 
     auth = polybolt_auth_frame(creds, rid="a1")
     assert auth["op"] == "auth"
     assert auth["rid"] == "a1"
     assert isinstance(auth["auth"], dict)
     assert auth["auth"]["apiKey"] == "key-secret-1"
+    assert auth["auth"]["chainlink_api_key"] == "cl-secret-4"
 
     sub = polybolt_twap_subscribe_frame(
         [Asset.BTC, Asset.ETH, Asset.SOL, Asset.XRP], window_seconds=60
@@ -312,6 +319,7 @@ def test_f17_polybolt_credentials_redaction_and_handshake_frames() -> None:
     subs = sub["subscriptions"]
     assert isinstance(subs, list) and len(subs) == 4
     assert [s["filter"]["symbol"] for s in subs] == ["btcusd", "ethusd", "solusd", "xrpusd"]
+    assert all(s["filter"]["provider"] == "chainlink" for s in subs)
     assert all(s["channel"] == POLYBOLT_CHANNEL_TWAP for s in subs)
     assert polybolt_symbol(Asset.SOL) == "solusd"
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -1100,17 +1101,21 @@ def _feature_map(features: object) -> dict[str, tuple[float, datetime | None]]:
 
 def _extract_executable_cost(payload: dict[str, object]) -> float | None:
     fill_fraction = _finite_float(payload.get("fill_fraction"))
-    if fill_fraction is not None and fill_fraction < 1.0 - 1e-9:
+    has_full_fill = (
+        fill_fraction is not None and 1.0 - 1e-9 <= fill_fraction <= 1.0 + 1e-9
+    )
+    if has_full_fill:
+        for key in (
+            "selected_side_executable_cost",
+            "selected_side_cost",
+            "executable_cost",
+            "all_in_cost_per_share",
+        ):
+            value = _finite_float(payload.get(key))
+            if value is not None and 0 < value < 1:
+                return value
+    elif "fill_fraction" in payload:
         return None
-    for key in (
-        "selected_side_executable_cost",
-        "selected_side_cost",
-        "executable_cost",
-        "all_in_cost_per_share",
-    ):
-        value = _finite_float(payload.get(key))
-        if value is not None and 0 < value < 1:
-            return value
     for nested_key in ("pricing", "edge", "execution_context", "directional_assessment"):
         nested = payload.get(nested_key)
         if isinstance(nested, dict):
@@ -1491,29 +1496,35 @@ def _bootstrap_uncertainty(
             replay_pnl_p95=None,
         )
     seed_material = "|".join(item[0].condition_id for item in economic_items)
-    state = int(hashlib.sha256(seed_material.encode()).hexdigest()[:16], 16)
+    seed_int = int(hashlib.sha256(seed_material.encode()).hexdigest()[:16], 16)
+    rng = random.Random(seed_int)
     ev_samples: list[float] = []
     pnl_samples: list[float] = []
     count = len(economic_items)
+    block_length = max(2, min(count // 2, round(count ** (1.0 / 3.0))))
     for _ in range(BOOTSTRAP_RESAMPLES):
         evs: list[float] = []
         pnls: list[float] = []
-        for _ in range(count):
-            state = _lcg_next(state)
-            example, probability = economic_items[state % count]
-            cost = example.executable_cost
-            if cost is None:
-                continue
-            selected_up = probability >= 0.5
-            selected_probability = probability if selected_up else 1.0 - probability
-            evs.append(selected_probability - cost)
-            pnls.append((1.0 - cost) if example.outcome_up is selected_up else -cost)
+        drawn = 0
+        while drawn < count:
+            start = rng.randrange(count)
+            step_count = min(block_length, count - drawn)
+            for offset in range(step_count):
+                example, probability = economic_items[(start + offset) % count]
+                cost = example.executable_cost
+                if cost is None:
+                    continue
+                selected_up = probability >= 0.5
+                selected_probability = probability if selected_up else 1.0 - probability
+                evs.append(selected_probability - cost)
+                pnls.append((1.0 - cost) if example.outcome_up is selected_up else -cost)
+            drawn += step_count
         if evs:
             ev_samples.append(sum(evs) / len(evs))
             pnl_samples.append(sum(pnls))
     return P23Uncertainty(
         status="OK",
-        method="CONDITION_LEVEL_DETERMINISTIC_BOOTSTRAP",
+        method="CIRCULAR_BLOCK_DETERMINISTIC_BOOTSTRAP",
         resamples=len(ev_samples),
         economic_condition_count=count,
         after_cost_ev_p05=_percentile(ev_samples, 0.05),
@@ -1523,10 +1534,6 @@ def _bootstrap_uncertainty(
         replay_pnl_p50=_percentile(pnl_samples, 0.50),
         replay_pnl_p95=_percentile(pnl_samples, 0.95),
     )
-
-
-def _lcg_next(state: int) -> int:
-    return (6364136223846793005 * state + 1442695040888963407) % (2**64)
 
 
 def _percentile(values: list[float], percentile: float) -> float | None:

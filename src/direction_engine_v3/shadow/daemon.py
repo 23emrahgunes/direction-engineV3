@@ -803,6 +803,8 @@ class PublicShadowDataClient:
             in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES, Horizon.ONE_HOUR},
             market_category="crypto",
             effective_at=recv_ts,
+            asset=discovery.market.asset,
+            horizon=discovery.market.horizon,
         )
 
     def _parse_proxy_depth(
@@ -1913,8 +1915,37 @@ class ShadowDaemon:
                 },
             )
             return False, {"router_status": "BOOK_OR_FEE_UNAVAILABLE_AT_ENTRY"}, abstains
+        if (
+            directional_policy is not None
+            and directional_policy.target_checkpoint_seconds is not None
+            and directional_policy.checkpoint_tolerance_seconds is not None
+        ):
+            entry_tte = Decimal(str((market.window_end - entry_checked_at).total_seconds()))
+            if (
+                abs(entry_tte - directional_policy.target_checkpoint_seconds)
+                > directional_policy.checkpoint_tolerance_seconds
+            ):
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="CHECKPOINT_WINDOW_MISMATCH_AT_ENTRY",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "entry_checked_at": entry_checked_at.isoformat(),
+                        "entry_tte_seconds": str(entry_tte),
+                        "target_checkpoint_seconds": str(
+                            directional_policy.target_checkpoint_seconds
+                        ),
+                        "checkpoint_tolerance_seconds": str(
+                            directional_policy.checkpoint_tolerance_seconds
+                        ),
+                        "label": _PAPER_LABEL,
+                    },
+                )
+                return False, {"router_status": "CHECKPOINT_WINDOW_MISMATCH_AT_ENTRY"}, abstains
         entry_pricing_policy = PricingPolicy(
-            max_book_age=timedelta(seconds=30),
+            max_book_age=_RISK_MAX_BOOK_AGE,
             max_fee_age=timedelta(seconds=30),
             slippage_buffer_bps=Decimal("10"),
             fee_buffer_bps=Decimal("500"),
@@ -2425,6 +2456,64 @@ class ShadowDaemon:
                 },
             )
             return False, {"router_status": "CANDIDATE_EXPIRED_BEFORE_SUBMIT"}, abstains
+        if (
+            directional_policy is not None
+            and directional_policy.target_checkpoint_seconds is not None
+            and directional_policy.checkpoint_tolerance_seconds is not None
+        ):
+            submit_tte = Decimal(str((market.window_end - submitted_at).total_seconds()))
+            if (
+                abs(submit_tte - directional_policy.target_checkpoint_seconds)
+                > directional_policy.checkpoint_tolerance_seconds
+            ):
+                abstains = self._record_abstain(
+                    state,
+                    cycle_id=cycle_id,
+                    strategy=StrategyKind.DIRECTIONAL_EDGE,
+                    reason="CHECKPOINT_WINDOW_MISMATCH_BEFORE_SUBMIT",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "submitted_at": submitted_at.isoformat(),
+                        "submit_tte_seconds": str(submit_tte),
+                        "target_checkpoint_seconds": str(
+                            directional_policy.target_checkpoint_seconds
+                        ),
+                        "checkpoint_tolerance_seconds": str(
+                            directional_policy.checkpoint_tolerance_seconds
+                        ),
+                        "label": _PAPER_LABEL,
+                    },
+                )
+                return (
+                    False,
+                    {"router_status": "CHECKPOINT_WINDOW_MISMATCH_BEFORE_SUBMIT"},
+                    abstains,
+                )
+        try:
+            simulate_depth(
+                selected_book,
+                selected_fee,
+                side=OrderSide.BUY,
+                requested_quantity=execution_quantity,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_pricing_policy,
+            )
+        except PricingUnavailableError as exc:
+            abstains = self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.DIRECTIONAL_EDGE,
+                reason="STALE_BOOK_OR_FEE_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "error": _safe_error_text(exc),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return False, {"router_status": "STALE_BOOK_OR_FEE_BEFORE_SUBMIT"}, abstains
         plan = build_directional_paper_plan(
             candidate,
             market,
@@ -3479,6 +3568,41 @@ class ShadowDaemon:
                 payload={
                     "candidate_id": candidate.candidate_id,
                     "submitted_at": submitted_at.isoformat(),
+                    "label": _PAPER_LABEL,
+                },
+            )
+            return
+        try:
+            simulate_depth(
+                state.up_book,
+                up_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.shares,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_policy,
+            )
+            simulate_depth(
+                state.down_book,
+                down_fee,
+                side=OrderSide.BUY,
+                requested_quantity=opportunity.shares,
+                limit_price=Decimal("1"),
+                role=LiquidityRole.TAKER,
+                observed_at=submitted_at,
+                policy=entry_policy,
+            )
+        except PricingUnavailableError as exc:
+            self._record_abstain(
+                state,
+                cycle_id=cycle_id,
+                strategy=StrategyKind.STRUCTURAL_ARBITRAGE,
+                reason="STALE_BOOK_OR_FEE_BEFORE_SUBMIT",
+                payload={
+                    "candidate_id": candidate.candidate_id,
+                    "submitted_at": submitted_at.isoformat(),
+                    "error": _safe_error_text(exc),
                     "label": _PAPER_LABEL,
                 },
             )

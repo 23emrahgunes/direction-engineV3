@@ -250,6 +250,7 @@ def run_5m_burn_in_audit(
             abstains=abstains_by_asset[asset.value],
             v2_artifact=v2_artifact,
             promo_decision=promo_decision,
+            report_now=generated_at,
         )
         report = _audit_single_asset(
             asset=asset,
@@ -478,8 +479,12 @@ def _audit_single_asset(
     elif clob_brier is None or (brier_skill is None and ll_delta is None):
         failed.append("V2_ARTIFACT_CLOB_BENCHMARK_MISSING")
         insufficient_codes.append("V2_ARTIFACT_CLOB_BENCHMARK_MISSING")
-    elif (matched_clob_count is not None and matched_clob_count <= 0) or (
-        offline_clob_cov is not None and offline_clob_cov < 0.30
+    elif (
+        matched_clob_count is None
+        or matched_clob_count <= 0
+        or offline_clob_cov is None
+        or offline_clob_cov < 0.30
+        or offline_clob_cov > 1.0
     ):
         failed.append("V2_ARTIFACT_CLOB_COVERAGE_INSUFFICIENT")
         insufficient_codes.append("V2_ARTIFACT_CLOB_COVERAGE_INSUFFICIENT")
@@ -713,8 +718,11 @@ def _read_corpus_5m_stats(corpus_path: Path) -> dict[str, dict[str, object]]:
             if isinstance(val, dict):
                 up_ff = _opt_float(val.get("up_fill_fraction"))
                 down_ff = _opt_float(val.get("down_fill_fraction"))
-                full_fill = (up_ff is None or up_ff >= 1.0 - 1e-9) and (
-                    down_ff is None or down_ff >= 1.0 - 1e-9
+                full_fill = (
+                    up_ff is not None
+                    and down_ff is not None
+                    and 1.0 - 1e-9 <= up_ff <= 1.0 + 1e-9
+                    and 1.0 - 1e-9 <= down_ff <= 1.0 + 1e-9
                 )
                 if (
                     full_fill
@@ -749,7 +757,8 @@ def _read_paper_5m_rows(
                        s.realized_paper_pnl AS settled_pnl,
                        s.win_loss AS settled_win_loss,
                        s.official_winning_side AS settled_winning_side,
-                       s.cost_basis_usdc AS settled_cost_basis
+                       s.cost_basis_usdc AS settled_cost_basis,
+                       s.settled_at AS settled_at
                 FROM paper_trade_snapshots t
                 LEFT JOIN paper_trade_settlements s ON t.trade_id = s.trade_id
                 WHERE t.strategy=? AND t.horizon=?
@@ -785,6 +794,7 @@ def _trade_attribution_exclusion_reason(
     *,
     v2_artifact: FiveMinRuntimeArtifact | None,
     promo_decision: ModelGovernanceDecision | None,
+    report_now: datetime | None = None,
 ) -> str | None:
     """Return an explicit exclusion reason if a trade cannot be attributed to the active model."""
 
@@ -797,7 +807,9 @@ def _trade_attribution_exclusion_reason(
         return "ARTIFACT_CHECKSUM_MISMATCH"
 
     trade_model = payload.get("model_version")
-    if isinstance(trade_model, str) and trade_model.strip() and trade_model != v2_artifact.model_id:
+    if not isinstance(trade_model, str) or not trade_model.strip():
+        return "MISSING_MODEL_VERSION"
+    if trade_model.strip() != v2_artifact.model_id:
         return "MODEL_VERSION_MISMATCH"
 
     if promo_decision is not None and promo_decision.promotion_id is not None:
@@ -820,9 +832,38 @@ def _trade_attribution_exclusion_reason(
     ):
         return "DECISION_POLICY_MISMATCH"
 
+    policy_cp = _opt_float(policy_obj.get("target_checkpoint_seconds"))
+    payload_cp = _opt_float(payload.get("selected_checkpoint"))
+    if policy_cp is None and payload_cp is None:
+        return "MISSING_CHECKPOINT_POLICY"
+    if policy_cp is not None and abs(policy_cp - float(v2_artifact.selected_checkpoint)) > 1e-6:
+        return "CHECKPOINT_POLICY_MISMATCH"
+    if payload_cp is not None and abs(payload_cp - float(v2_artifact.selected_checkpoint)) > 1e-6:
+        return "CHECKPOINT_POLICY_MISMATCH"
+
+    policy_tol = _opt_float(policy_obj.get("checkpoint_tolerance_seconds"))
+    payload_tol = _opt_float(payload.get("checkpoint_tolerance_seconds"))
+    if policy_tol is None and payload_tol is None:
+        return "MISSING_CHECKPOINT_POLICY"
+    if (
+        policy_tol is not None
+        and abs(policy_tol - float(v2_artifact.checkpoint_tolerance_seconds)) > 1e-6
+    ):
+        return "CHECKPOINT_POLICY_MISMATCH"
+    if (
+        payload_tol is not None
+        and abs(payload_tol - float(v2_artifact.checkpoint_tolerance_seconds)) > 1e-6
+    ):
+        return "CHECKPOINT_POLICY_MISMATCH"
+
     trade_ts = _parse_iso_utc(payload.get("decision_at") or row.get("observed_at"))
     if trade_ts is None:
         return "MISSING_TRADE_TIMESTAMP"
+    if report_now is not None and trade_ts > report_now:
+        return "AFTER_REPORT_TIMESTAMP"
+    settled_ts = _parse_iso_utc(row.get("settled_at") or payload.get("settled_at"))
+    if report_now is not None and settled_ts is not None and settled_ts > report_now:
+        return "SETTLED_AFTER_REPORT_TIMESTAMP"
     freeze_cutoff = v2_artifact.trained_through
     if promo_decision is not None and promo_decision.promoted_at is not None:
         freeze_cutoff = max(freeze_cutoff, promo_decision.promoted_at)
@@ -838,6 +879,7 @@ def _aggregate_attributed_paper_stats(
     abstains: Counter[str],
     v2_artifact: FiveMinRuntimeArtifact | None,
     promo_decision: ModelGovernanceDecision | None,
+    report_now: datetime | None = None,
 ) -> dict[str, object]:
     open_count = 0
     pnls: list[float] = []
@@ -860,7 +902,13 @@ def _aggregate_attributed_paper_stats(
         raw_pnl = _opt_float(row["settled_pnl"])
         if raw_pnl is None:
             raw_pnl = _opt_float(payload.get("realized_paper_pnl")) or 0.0
-        if is_settled:
+        trade_ts = _parse_iso_utc(payload.get("decision_at") or row.get("observed_at"))
+        settled_ts = _parse_iso_utc(row.get("settled_at") or payload.get("settled_at"))
+        is_after_report = report_now is not None and (
+            (trade_ts is not None and trade_ts > report_now)
+            or (settled_ts is not None and settled_ts > report_now)
+        )
+        if is_settled and not is_after_report:
             bucket_pnls.append(raw_pnl)
 
         exclusion = _trade_attribution_exclusion_reason(
@@ -868,6 +916,7 @@ def _aggregate_attributed_paper_stats(
             payload,
             v2_artifact=v2_artifact,
             promo_decision=promo_decision,
+            report_now=report_now,
         )
         if exclusion is not None:
             excluded_reasons[exclusion] += 1

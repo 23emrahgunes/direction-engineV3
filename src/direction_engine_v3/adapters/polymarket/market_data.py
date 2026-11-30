@@ -207,8 +207,12 @@ def parse_fee_schedule(
     )
 
 
+POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT: Final = datetime(2026, 11, 20, 23, 59, tzinfo=UTC)
 POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT: Final = datetime(2026, 4, 28, 11, 0, tzinfo=UTC)
 POLYMARKET_CLOB_V1_FEE_EFFECTIVE_AT: Final = datetime(2026, 1, 6, 0, 0, tzinfo=UTC)
+_POLYMARKET_CRYPTO_V3_BTC_SHORT_RATE: Final = Decimal("0.05")
+_POLYMARKET_CRYPTO_V3_OTHER_RATE: Final = Decimal("0.01")
+_POLYMARKET_CRYPTO_V3_EXPONENT: Final = Decimal("1")
 _POLYMARKET_CRYPTO_V2_RATE: Final = Decimal("0.072")
 _POLYMARKET_CRYPTO_V2_EXPONENT: Final = Decimal("1")
 _POLYMARKET_CRYPTO_V1_RATE: Final = Decimal("0.25")
@@ -228,14 +232,19 @@ def parse_fee_rate(
     dynamic_crypto_curve: bool = False,
     market_category: str = "crypto",
     effective_at: datetime | None = None,
+    asset: Asset | None = None,
+    horizon: Horizon | None = None,
 ) -> FeeSchedule:
     """Parse the public CLOB token fee-rate payload with effective-date curve awareness.
 
-    On Polymarket CLOB V2 (effective 2026-04-28T11:00:00Z), crypto taker markets
-    charge ``fee = shares * 0.072 * p * (1 - p)`` (``exponent=1``) with zero maker
-    fee, while ``/fee-rate`` returns a non-zero ``base_fee`` indicator (e.g. 1000 bps).
-    Prior to CLOB V2 (2026-01-06 to 2026-04-28), crypto markets used
-    ``rate=0.25, exponent=2``.
+    Polymarket crypto taker fee regimes (zero maker fee):
+    - Effective 2026-11-20T23:59:00Z (V3):
+      - BTC 5m / 15m up/down markets: ``fee = shares * 0.05 * p * (1 - p)`` (``exponent=1``)
+      - All other crypto markets (ETH/SOL/XRP 5m/15m/1h and BTC 1h):
+        ``fee = shares * 0.01 * p * (1 - p)`` (``exponent=1``)
+      - Fails closed if ``asset`` or ``horizon`` is omitted when using default V3 crypto curve.
+    - 2026-04-28T11:00:00Z to 2026-11-20T23:59:00Z (V2): ``rate=0.072, exponent=1``.
+    - 2026-01-06T00:00:00Z to 2026-04-28T11:00:00Z (V1): ``rate=0.25, exponent=2``.
 
     Fails closed on partial dynamic schemas, unknown explicit fee types/modes,
     unsupported categories, or unexpected non-zero ``base_fee`` outside verified bounds.
@@ -278,7 +287,20 @@ def parse_fee_rate(
             raise MarketDataSchemaError(
                 f"unexpected base_fee {taker_base_bps} outside verified Polymarket crypto range"
             )
-        if as_of >= POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT:
+        if as_of >= POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT:
+            if asset is None or horizon is None:
+                raise MarketDataSchemaError(
+                    "asset and horizon are required for Polymarket post-2026-11-20 crypto fee curve"
+                )
+            if asset is Asset.BTC and horizon in {Horizon.FIVE_MINUTES, Horizon.FIFTEEN_MINUTES}:
+                rate = _POLYMARKET_CRYPTO_V3_BTC_SHORT_RATE
+                schedule_version = "polymarket-clob-v3-crypto-btc-short-2026-11-20"
+            else:
+                rate = _POLYMARKET_CRYPTO_V3_OTHER_RATE
+                schedule_version = "polymarket-clob-v3-crypto-other-2026-11-20"
+            exponent = _POLYMARKET_CRYPTO_V3_EXPONENT
+            effective_from = POLYMARKET_CLOB_V3_FEE_EFFECTIVE_AT
+        elif as_of >= POLYMARKET_CLOB_V2_FEE_EFFECTIVE_AT:
             rate = _POLYMARKET_CRYPTO_V2_RATE
             exponent = _POLYMARKET_CRYPTO_V2_EXPONENT
             schedule_version = "polymarket-clob-v2-crypto-2026-04-28"

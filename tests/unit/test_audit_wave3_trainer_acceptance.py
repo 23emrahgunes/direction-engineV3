@@ -47,6 +47,8 @@ def _example(
             up_all_in_cost=up_cost,
             down_all_in_cost=down_cost,
             implied_p_up_mid=implied_p_up_mid,
+            up_fill_fraction=1.0 if up_cost is not None else None,
+            down_fill_fraction=1.0 if down_cost is not None else None,
         ),
     )
 

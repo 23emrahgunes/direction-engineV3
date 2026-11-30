@@ -581,7 +581,14 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
         "win_loss": "WIN",
         "stake": "1.0",
     }
-    valid_policy = {"min_net_edge": "0.05", "uncertainty_buffer": "0.02"}
+    valid_tol = str(art_payload.get("checkpoint_tolerance_seconds", 12.0))
+    valid_policy = {
+        "min_net_edge": "0.05",
+        "uncertainty_buffer": "0.02",
+        "target_checkpoint_seconds": "60",
+        "checkpoint_tolerance_seconds": valid_tol,
+    }
+    valid_model_id = str(art_payload["model_id"])
     bad_cases: list[tuple[str, datetime, dict[str, object]]] = [
         ("legacy-no-checksum", post_ts, dict(base_win)),
         (
@@ -589,6 +596,7 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
             post_ts,
             {
                 **base_win,
+                "model_version": valid_model_id,
                 "model_artifact_checksum": "0" * 64,
                 "promotion_id": "promo-new-btc",
                 "decision_policy": valid_policy,
@@ -599,6 +607,7 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
             post_ts,
             {
                 **base_win,
+                "model_version": valid_model_id,
                 "model_artifact_checksum": art_payload["artifact_checksum"],
                 "promotion_id": "promo-old",
                 "decision_policy": valid_policy,
@@ -609,9 +618,15 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
             post_ts,
             {
                 **base_win,
+                "model_version": valid_model_id,
                 "model_artifact_checksum": art_payload["artifact_checksum"],
                 "promotion_id": "promo-new-btc",
-                "decision_policy": {"min_net_edge": "0.01", "uncertainty_buffer": "0.02"},
+                "decision_policy": {
+                    "min_net_edge": "0.01",
+                    "uncertainty_buffer": "0.02",
+                    "target_checkpoint_seconds": "60",
+                    "checkpoint_tolerance_seconds": valid_tol,
+                },
             },
         ),
         (
@@ -619,6 +634,7 @@ def test_f03_burn_in_excludes_legacy_other_model_and_pre_freeze_without_deleting
             promoted_at - timedelta(minutes=5),
             {
                 **base_win,
+                "model_version": valid_model_id,
                 "model_artifact_checksum": art_payload["artifact_checksum"],
                 "promotion_id": "promo-new-btc",
                 "decision_policy": valid_policy,

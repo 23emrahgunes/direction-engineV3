@@ -70,6 +70,7 @@ class BinanceLocalOrderBook:
         self._pending_deltas: deque[BinanceDepthDelta] = deque(maxlen=_MAX_PENDING_DELTAS)
         self._sequence_gaps: int = 0
         self._resync_count: int = 0
+        self._stale_snapshots_ignored: int = 0
 
     @property
     def state(self) -> str:
@@ -95,6 +96,10 @@ class BinanceLocalOrderBook:
     def resync_count(self) -> int:
         return self._resync_count
 
+    @property
+    def stale_snapshots_ignored(self) -> int:
+        return self._stale_snapshots_ignored
+
     def reset(self, *, count_resync: bool = False) -> None:
         """Invalidate local book state on reconnect or sequence gap."""
 
@@ -114,16 +119,21 @@ class BinanceLocalOrderBook:
 
         if snapshot.asset is not self._asset:
             raise ValueError("snapshot asset mismatch")
-        self._bids = {price: qty for price, qty in snapshot.bids if qty > _ZERO}
-        self._asks = {price: qty for price, qty in snapshot.asks if qty > _ZERO}
-        if not self._bids or not self._asks:
-            self.reset()
+        if (
+            self.is_synchronized
+            and self._last_update_id is not None
+            and snapshot.last_update_id <= self._last_update_id
+        ):
+            self._stale_snapshots_ignored += 1
             return None, None
-        best_bid = max(self._bids)
-        best_ask = min(self._asks)
-        if best_bid >= best_ask:
-            self.reset()
+        candidate_bids = {price: qty for price, qty in snapshot.bids if qty > _ZERO}
+        candidate_asks = {price: qty for price, qty in snapshot.asks if qty > _ZERO}
+        if not candidate_bids or not candidate_asks or max(candidate_bids) >= min(candidate_asks):
+            if not self.is_synchronized:
+                self.reset()
             return None, None
+        self._bids = candidate_bids
+        self._asks = candidate_asks
         self._last_update_id = snapshot.last_update_id
         self._state = "SYNCHRONIZED"
         self._awaiting_first_delta = True

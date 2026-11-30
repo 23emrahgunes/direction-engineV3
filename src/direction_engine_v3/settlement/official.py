@@ -291,7 +291,7 @@ class DirectionalCheckpointLabeler:
                     payload=_label_task_payload(candidate, result),
                 )
                 continue
-            if result.status is OfficialSettlementStatus.VOID or result.winning_side is None:
+            if result.status is OfficialSettlementStatus.VOID:
                 blocked += 1
                 terminal += 1
                 reason = f"CORPUS_LABEL_TERMINAL:{result.reason}"
@@ -303,6 +303,40 @@ class DirectionalCheckpointLabeler:
                     now=now,
                     reason=reason,
                     next_attempt_at=None,
+                    payload=_label_task_payload(candidate, result),
+                )
+                continue
+            if (
+                result.status is OfficialSettlementStatus.SETTLEMENT_BLOCKED
+                or result.winning_side is None
+            ):
+                blocked += 1
+                if result.reason == "MARKET_ID_REQUIRED_FOR_SETTLEMENT_V2":
+                    terminal += 1
+                    reason = f"CORPUS_LABEL_TERMINAL:{result.reason}"
+                    errors.append(f"{candidate.condition_id}:{result.reason}")
+                    self._record_label_task(
+                        condition_id=candidate.condition_id,
+                        evidence_hash=result.evidence_hash,
+                        state="TERMINAL_INVALID",
+                        now=now,
+                        reason=reason,
+                        next_attempt_at=None,
+                        payload=_label_task_payload(candidate, result),
+                    )
+                    continue
+                reason = f"CORPUS_LABEL_BLOCKED:{result.reason}"
+                errors.append(f"{candidate.condition_id}:{result.reason}")
+                state, next_at = _retry_backoff_decision(prev_task, now)
+                if state == "QUARANTINED":
+                    quarantined += 1
+                self._record_label_task(
+                    condition_id=candidate.condition_id,
+                    evidence_hash=result.evidence_hash,
+                    state=state,
+                    now=now,
+                    reason=reason,
+                    next_attempt_at=next_at,
                     payload=_label_task_payload(candidate, result),
                 )
                 continue
