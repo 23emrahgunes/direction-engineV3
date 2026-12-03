@@ -11,7 +11,7 @@ profiles, static access keys, or manual SSM send-command steps.
 - Branch: `main`
 - AWS account: `605618941421`
 - Region: `eu-north-1`
-- Target instance: `i-0c0e730834569177e`
+- Target instance: `i-08e1676ad9c4fd94a`
 - Target project path: `/home/ubuntu/direction-engine-v3`
 - Role name: `direction-engine-v3-github-deploy-role`
 

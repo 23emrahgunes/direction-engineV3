@@ -21,7 +21,7 @@ concurrency:
 env:
   AWS_REGION: eu-north-1
   AWS_ROLE_ARN: arn:aws:iam::605618941421:role/direction-engine-v3-github-deploy-role
-  INSTANCE_ID: i-0c0e730834569177e
+  INSTANCE_ID: i-08e1676ad9c4fd94a
   PROJECT_DIR: /home/ubuntu/direction-engine-v3
 
 jobs:

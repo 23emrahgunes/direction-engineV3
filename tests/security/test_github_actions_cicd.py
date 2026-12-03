@@ -366,7 +366,7 @@ def test_iam_permission_policy_is_ssm_only_and_excludes_dangerous_actions() -> N
         "ssm:ListCommandInvocations",
         "ssm:DescribeInstanceInformation",
     }
-    assert "i-0c0e730834569177e" in encoded
+    assert "i-08e1676ad9c4fd94a" in encoded
     assert "AWS-RunShellScript" in encoded
     forbidden = (
         "AdministratorAccess",

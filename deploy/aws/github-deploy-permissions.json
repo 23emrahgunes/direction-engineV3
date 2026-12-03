@@ -6,7 +6,7 @@
       "Effect": "Allow",
       "Action": "ssm:SendCommand",
       "Resource": [
-        "arn:aws:ec2:eu-north-1:605618941421:instance/i-0c0e730834569177e",
+        "arn:aws:ec2:eu-north-1:605618941421:instance/i-08e1676ad9c4fd94a",
         "arn:aws:ssm:eu-north-1::document/AWS-RunShellScript"
       ],
       "Condition": {
