@@ -33,7 +33,7 @@ run_ubuntu() {
 }
 
 run_ubuntu_python() {
-  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' -"
+  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && PYTHONPATH='$PROJECT_DIR/src' '$PY' -"
 }
 
 deploy_git_status() {

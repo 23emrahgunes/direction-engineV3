@@ -65,6 +65,7 @@ def test_deploy_script_is_fast_paper_only_and_does_not_wait_for_strategy_evidenc
     assert "24h" not in source.lower()
     assert "workflow_dispatch" not in source
     assert "run_ubuntu_python()" in source
+    assert "PYTHONPATH='$PROJECT_DIR/src' '$PY' -" in source
     assert "run_ubuntu \"$PY - <<'PY'" not in source
     assert "LIVE_TRADING_ENABLED=true" not in source
     assert "LIVE_AUTO_ARM=true" not in source
