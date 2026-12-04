@@ -8,6 +8,7 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/direction-engine-v3
+EnvironmentFile=-/etc/direction-engine-v3/polybolt.env
 Environment=PYTHONPATH=/home/ubuntu/direction-engine-v3/src
 Environment=APP_MODE=PAPER
 Environment=LIVE_TRADING_ENABLED=false

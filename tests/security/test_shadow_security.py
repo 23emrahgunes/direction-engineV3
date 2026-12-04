@@ -41,3 +41,78 @@ def test_shadow_runtime_does_not_convert_proxy_to_official_reference() -> None:
 
     assert "_official_from_proxy" not in source
     assert "OfficialReference(" not in source
+
+
+def test_shadow_systemd_optional_polybolt_env_file_precedes_paper_safety_guards() -> None:
+    shadow_unit = Path("deploy/systemd/direction-engine-v3-shadow.service").read_text(
+        encoding="utf-8"
+    )
+    dashboard_unit = Path("deploy/systemd/direction-engine-v3-dashboard.service").read_text(
+        encoding="utf-8"
+    )
+    report_unit = Path("deploy/systemd/direction-engine-v3-shadow-report.service").read_text(
+        encoding="utf-8"
+    )
+
+    env_file_line = "EnvironmentFile=-/etc/direction-engine-v3/polybolt.env"
+    assert env_file_line in shadow_unit
+    env_file_idx = shadow_unit.index(env_file_line)
+    assert env_file_idx < shadow_unit.index("Environment=APP_MODE=PAPER")
+    assert env_file_idx < shadow_unit.index("Environment=LIVE_TRADING_ENABLED=false")
+    assert env_file_idx < shadow_unit.index("Environment=LIVE_AUTO_ARM=false")
+
+    lowered = shadow_unit.lower()
+    assert "direction_engine_chainlink_provider=polybolt" not in lowered
+    for forbidden in ("private_key", "funder_address", "pm_edge_clob", "api_secret"):
+        assert forbidden not in lowered
+
+    assert "polybolt.env" not in dashboard_unit
+    assert "polybolt.env" not in report_unit
+
+
+def test_polybolt_auto_mode_requires_all_four_canonical_keys_and_ignores_legacy_names() -> None:
+    from direction_engine_v3.adapters.chainlink import PolyBoltCredentials
+    from direction_engine_v3.adapters.public_transport import PublicTransport
+    from direction_engine_v3.market_data.clock import SystemClock
+    from direction_engine_v3.market_data.official_runtime import ChainlinkTwapCollector
+
+    legacy_only = {
+        "PM_EDGE_CLOB_API_KEY": "k",
+        "PM_EDGE_CLOB_API_SECRET": "s",
+        "PM_EDGE_CLOB_API_PASSPHRASE": "p",
+        "PM_EDGE_PRIVATE_KEY": "0xdeadbeef",
+    }
+    assert PolyBoltCredentials.from_env(legacy_only) is None
+
+    three_keys_only = {
+        "POLYBOLT_API_KEY": "k",
+        "POLYBOLT_API_SECRET": "s",
+        "POLYBOLT_API_PASSPHRASE": "p",
+    }
+    assert PolyBoltCredentials.from_env(three_keys_only) is None
+
+    transport = PublicTransport()
+    clock = SystemClock()
+    collector_incomplete = ChainlinkTwapCollector(
+        transport,
+        clock,
+        provider_mode="auto",
+        polybolt_credentials=PolyBoltCredentials.from_env(three_keys_only),
+    )
+    assert collector_incomplete.status().provider_mode == "rtds"
+
+    all_four_keys = {
+        "POLYBOLT_API_KEY": "k",
+        "POLYBOLT_API_SECRET": "s",
+        "POLYBOLT_API_PASSPHRASE": "p",
+        "POLYBOLT_CHAINLINK_API_KEY": "cl-k",
+    }
+    creds = PolyBoltCredentials.from_env(all_four_keys)
+    assert creds is not None
+    collector_ready = ChainlinkTwapCollector(
+        transport,
+        clock,
+        provider_mode="auto",
+        polybolt_credentials=creds,
+    )
+    assert collector_ready.status().provider_mode == "polybolt"
