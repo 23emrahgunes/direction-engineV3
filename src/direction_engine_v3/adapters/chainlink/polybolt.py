@@ -97,7 +97,7 @@ class PolyBoltCredentials:
         cls,
         env: Mapping[str, str] | None = None,
         *,
-        require_chainlink_api_key: bool = True,
+        require_chainlink_api_key: bool = False,
     ) -> PolyBoltCredentials | None:
         """Load credentials from environment without logging or fabricating defaults."""
 
@@ -223,7 +223,7 @@ def polybolt_auth_frame(
     credentials: PolyBoltCredentials,
     *,
     rid: str = "a1",
-    require_chainlink_api_key: bool = True,
+    require_chainlink_api_key: bool = False,
 ) -> dict[str, object]:
     """Construct the documented PolyBolt v2 L2 auth frame (post-2026-11-30 schema)."""
 

@@ -70,8 +70,8 @@ def test_shadow_systemd_optional_polybolt_env_file_precedes_paper_safety_guards(
     assert "polybolt.env" not in report_unit
 
 
-def test_polybolt_auto_mode_requires_all_four_canonical_keys_and_ignores_legacy_names() -> None:
-    from direction_engine_v3.adapters.chainlink import PolyBoltCredentials
+def test_polybolt_auto_mode_uses_canonical_clob_keys_and_ignores_legacy_names() -> None:
+    from direction_engine_v3.adapters.chainlink import PolyBoltCredentials, polybolt_auth_frame
     from direction_engine_v3.adapters.public_transport import PublicTransport
     from direction_engine_v3.market_data.clock import SystemClock
     from direction_engine_v3.market_data.official_runtime import ChainlinkTwapCollector
@@ -84,12 +84,11 @@ def test_polybolt_auto_mode_requires_all_four_canonical_keys_and_ignores_legacy_
     }
     assert PolyBoltCredentials.from_env(legacy_only) is None
 
-    three_keys_only = {
+    incomplete_l2 = {
         "POLYBOLT_API_KEY": "k",
         "POLYBOLT_API_SECRET": "s",
-        "POLYBOLT_API_PASSPHRASE": "p",
     }
-    assert PolyBoltCredentials.from_env(three_keys_only) is None
+    assert PolyBoltCredentials.from_env(incomplete_l2) is None
 
     transport = PublicTransport()
     clock = SystemClock()
@@ -97,22 +96,35 @@ def test_polybolt_auto_mode_requires_all_four_canonical_keys_and_ignores_legacy_
         transport,
         clock,
         provider_mode="auto",
-        polybolt_credentials=PolyBoltCredentials.from_env(three_keys_only),
+        polybolt_credentials=PolyBoltCredentials.from_env(incomplete_l2),
     )
     assert collector_incomplete.status().provider_mode == "rtds"
 
-    all_four_keys = {
+    three_keys = {
         "POLYBOLT_API_KEY": "k",
         "POLYBOLT_API_SECRET": "s",
         "POLYBOLT_API_PASSPHRASE": "p",
-        "POLYBOLT_CHAINLINK_API_KEY": "cl-k",
     }
-    creds = PolyBoltCredentials.from_env(all_four_keys)
-    assert creds is not None
-    collector_ready = ChainlinkTwapCollector(
+    creds_three = PolyBoltCredentials.from_env(three_keys)
+    assert creds_three is not None
+    assert creds_three.chainlink_api_key is None
+    assert "chainlink_api_key" not in polybolt_auth_frame(creds_three)
+    collector_three = ChainlinkTwapCollector(
         transport,
         clock,
         provider_mode="auto",
-        polybolt_credentials=creds,
+        polybolt_credentials=creds_three,
     )
-    assert collector_ready.status().provider_mode == "polybolt"
+    assert collector_three.status().provider_mode == "polybolt"
+
+    all_four_keys = {**three_keys, "POLYBOLT_CHAINLINK_API_KEY": "cl-k"}
+    creds_four = PolyBoltCredentials.from_env(all_four_keys)
+    assert creds_four is not None
+    assert polybolt_auth_frame(creds_four)["chainlink_api_key"] == "cl-k"
+    collector_four = ChainlinkTwapCollector(
+        transport,
+        clock,
+        provider_mode="auto",
+        polybolt_credentials=creds_four,
+    )
+    assert collector_four.status().provider_mode == "polybolt"

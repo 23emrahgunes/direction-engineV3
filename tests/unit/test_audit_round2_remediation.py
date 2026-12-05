@@ -809,18 +809,25 @@ def test_extra1_missing_and_nan_fill_fraction_rejected_everywhere(tmp_path: Path
 
 
 def test_f17_polybolt_post_nov30_auth_chainlink_api_key_and_provider_filter() -> None:
-    # Missing chainlink_api_key fails closed for Chainlink subscriptions
+    # Default 3-key CLOB L2 auth works (live-verified against wss://ws-live-v2.polymarket.com/ws)
+    # and omits chainlink_api_key when not configured, while strict mode fails closed.
     creds_without_cl = PolyBoltCredentials("k-secret", "s-secret", "p-secret")
+    auth_without_cl = polybolt_auth_frame(creds_without_cl)
+    assert auth_without_cl["op"] == "auth"
+    assert "chainlink_api_key" not in auth_without_cl
     with pytest.raises(ValueError, match="chainlink_api_key"):
-        polybolt_auth_frame(creds_without_cl)
+        polybolt_auth_frame(creds_without_cl, require_chainlink_api_key=True)
+
+    three_key_env = {
+        "POLYBOLT_API_KEY": "k",
+        "POLYBOLT_API_SECRET": "s",
+        "POLYBOLT_API_PASSPHRASE": "p",
+    }
+    parsed_three = PolyBoltCredentials.from_env(three_key_env)
+    assert parsed_three is not None
+    assert parsed_three.chainlink_api_key is None
     assert (
-        PolyBoltCredentials.from_env(
-            {
-                "POLYBOLT_API_KEY": "k",
-                "POLYBOLT_API_SECRET": "s",
-                "POLYBOLT_API_PASSPHRASE": "p",
-            }
-        )
+        PolyBoltCredentials.from_env(three_key_env, require_chainlink_api_key=True)
         is None
     )
 
