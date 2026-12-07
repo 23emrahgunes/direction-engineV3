@@ -18,6 +18,7 @@ from direction_engine_v3.evaluation.five_minute_trainer import (
     _bootstrap_trade_uncertainty,
     _evaluate_go_gates,
     evaluate_two_sided,
+    render_5m_benchmark_markdown,
     run_5m_training_pipeline,
 )
 from direction_engine_v3.features import DIRECTIONAL_FEATURE_SCHEMA_V2
@@ -369,4 +370,292 @@ def test_f12_final_holdout_cannot_influence_model_selection_or_weights(
     assert res_a.selected_checkpoint == res_b.selected_checkpoint
     assert res_a.selected_model_family == res_b.selected_model_family
     assert res_a.selected_regularization == res_b.selected_regularization
+    assert res_a.artifact_payload["model"] == res_b.artifact_payload["model"]
+
+
+# ---------------------------------------------------------------------------
+# Dev-only tradeability filtering & CLOB-relative checkpoint ranking
+# ---------------------------------------------------------------------------
+
+
+def _seed_checkpoint_row(
+    store: SQLiteDirectionalCorpusRepository,
+    *,
+    asset: Asset,
+    cond_id: str,
+    cond_start: datetime,
+    target: int,
+    signal_strength: float,
+    outcome_up: bool,
+    rng: random.Random,
+    priced: bool,
+    clob_mid: float | None,
+) -> None:
+    obs_at = cond_start + timedelta(seconds=300 - target)
+    direction = 1.0 if outcome_up else -1.0
+    feat_map = {
+        name: direction * signal_strength * 0.01 + rng.gauss(0.0, 0.008)
+        for name in CORE_V2_FEATURES
+    }
+    feat_map["tte_fraction"] = target / 300.0
+    feat_map["twap_lock_fraction"] = max(0.0, min(1.0, (60.0 - target) / 60.0))
+    feat_map["realized_volatility"] = 0.002 + abs(rng.gauss(0.0, 0.0004))
+    features_list = [
+        {
+            "name": name,
+            "value": val,
+            "source_ts": (obs_at - timedelta(seconds=1)).isoformat(),
+        }
+        for name, val in feat_map.items()
+    ]
+    valuation: dict[str, object]
+    if priced and clob_mid is not None:
+        valuation = {
+            "up_all_in_cost": min(0.98, max(0.02, clob_mid + 0.01)),
+            "down_all_in_cost": min(0.98, max(0.02, (1.0 - clob_mid) + 0.01)),
+            "up_fill_fraction": 1.0,
+            "down_fill_fraction": 1.0,
+            "implied_p_up_mid": clob_mid,
+        }
+    else:
+        valuation = {
+            "up_all_in_cost": None,
+            "down_all_in_cost": None,
+            "up_fill_fraction": None,
+            "down_fill_fraction": None,
+            "implied_p_up_mid": None,
+        }
+
+    store.save_checkpoint_observation(
+        checkpoint_id=f"{cond_id}-{target}s",
+        asset=asset,
+        horizon=Horizon.FIVE_MINUTES,
+        condition_id=cond_id,
+        checkpoint_target_tte_seconds=target,
+        feature_schema_version=DIRECTIONAL_FEATURE_SCHEMA_V2,
+        observed_at=obs_at,
+        actual_tte_seconds=target,
+        payload={
+            "feature_vector": {
+                "feature_set_version": DIRECTIONAL_FEATURE_SCHEMA_V2,
+                "generated_at": obs_at.isoformat(),
+                "features": features_list,
+            },
+            "valuation_pricing": valuation,
+        },
+    )
+
+
+def test_dev_tradeability_filter_excludes_low_coverage_30s_and_selects_tradeable_checkpoint(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dev_tradeable_filter.sqlite3"
+    store = SQLiteDirectionalCorpusRepository(db_path)
+    store.initialize()
+    rng = random.Random(2026)
+
+    for idx in range(150):
+        cond_id = f"btc-tradeable-{idx:04d}"
+        cond_start = BASE_TS + timedelta(minutes=5 * idx)
+        outcome_up = idx % 2 == 0
+        # 120s: moderate signal, 90% two-sided priced (tradeable)
+        _seed_checkpoint_row(
+            store,
+            asset=Asset.BTC,
+            cond_id=cond_id,
+            cond_start=cond_start,
+            target=120,
+            signal_strength=0.45,
+            outcome_up=outcome_up,
+            rng=rng,
+            priced=(idx % 10 != 0),
+            clob_mid=0.50 if (idx % 10 != 0) else None,
+        )
+        # 30s: near-perfect signal (much lower raw log-loss), BUT only 15% priced (< 30% gate)
+        _seed_checkpoint_row(
+            store,
+            asset=Asset.BTC,
+            cond_id=cond_id,
+            cond_start=cond_start,
+            target=30,
+            signal_strength=2.50,
+            outcome_up=outcome_up,
+            rng=rng,
+            priced=(idx % 20 < 3),
+            clob_mid=0.50 if (idx % 20 < 3) else None,
+        )
+        resolved_at = cond_start + timedelta(minutes=5, seconds=5)
+        store.attach_verified_outcome_to_condition_once(
+            condition_id=cond_id,
+            outcome={
+                "settlement_source_kind": "OFFICIAL",
+                "outcome_up": outcome_up,
+                "official_resolved_at": resolved_at.isoformat(),
+            },
+            official_resolved_at=resolved_at,
+            attached_at=resolved_at + timedelta(seconds=1),
+        )
+
+    result = run_5m_training_pipeline(
+        db_path, asset=Asset.BTC, code_sha="sha", minimum_final_conditions=30
+    )
+    assert result.selected_checkpoint == 120
+    by_cp = {int(str(d["checkpoint"])): d for d in result.checkpoint_dev_diagnostics}
+    assert by_cp[120]["eligible"] is True
+    assert by_cp[120]["eligibility_reason"] == "ELIGIBLE"
+    assert float(str(by_cp[120]["dev_pricing_coverage"])) >= 0.80
+    assert by_cp[30]["eligible"] is False
+    assert by_cp[30]["eligibility_reason"] == "BELOW_MIN_DEV_COVERAGE"
+    assert float(str(by_cp[30]["dev_pricing_coverage"])) < 0.30
+    # Confirm 30s genuinely had lower raw log-loss and would have shadowed 120s without filtering
+    assert float(str(by_cp[30]["best_dev_avg_log_loss"])) < float(
+        str(by_cp[120]["best_dev_avg_log_loss"])
+    )
+    markdown = render_5m_benchmark_markdown(result)
+    assert "## Development Checkpoint Eligibility & Ranking" in markdown
+    assert "BELOW_MIN_DEV_COVERAGE" in markdown
+
+
+def test_dev_selection_prefers_better_clob_relative_skill_over_raw_late_tte_logloss(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dev_clob_relative.sqlite3"
+    store = SQLiteDirectionalCorpusRepository(db_path)
+    store.initialize()
+    rng = random.Random(3030)
+
+    for idx in range(150):
+        cond_id = f"eth-clobrel-{idx:04d}"
+        cond_start = BASE_TS + timedelta(minutes=5 * idx)
+        outcome_up = idx % 2 == 0
+        # 120s: moderate signal (higher raw log-loss), stale 0.50 CLOB -> model BEATS CLOB
+        _seed_checkpoint_row(
+            store,
+            asset=Asset.ETH,
+            cond_id=cond_id,
+            cond_start=cond_start,
+            target=120,
+            signal_strength=0.45,
+            outcome_up=outcome_up,
+            rng=rng,
+            priced=True,
+            clob_mid=0.50,
+        )
+        # 60s: stronger signal (lower raw log-loss), BUT CLOB is already 0.96/0.04 -> model TRAILS
+        _seed_checkpoint_row(
+            store,
+            asset=Asset.ETH,
+            cond_id=cond_id,
+            cond_start=cond_start,
+            target=60,
+            signal_strength=0.90,
+            outcome_up=outcome_up,
+            rng=rng,
+            priced=True,
+            clob_mid=0.96 if outcome_up else 0.04,
+        )
+        resolved_at = cond_start + timedelta(minutes=5, seconds=5)
+        store.attach_verified_outcome_to_condition_once(
+            condition_id=cond_id,
+            outcome={
+                "settlement_source_kind": "OFFICIAL",
+                "outcome_up": outcome_up,
+                "official_resolved_at": resolved_at.isoformat(),
+            },
+            official_resolved_at=resolved_at,
+            attached_at=resolved_at + timedelta(seconds=1),
+        )
+
+    result = run_5m_training_pipeline(
+        db_path, asset=Asset.ETH, code_sha="sha", minimum_final_conditions=30
+    )
+    assert result.selected_checkpoint == 120
+    by_cp = {int(str(d["checkpoint"])): d for d in result.checkpoint_dev_diagnostics}
+    assert by_cp[120]["eligible"] is True
+    assert by_cp[60]["eligible"] is True
+    # 60s has lower raw log-loss, yet 120s wins because it beats CLOB while 60s trails CLOB
+    assert float(str(by_cp[60]["best_dev_avg_log_loss"])) < float(
+        str(by_cp[120]["best_dev_avg_log_loss"])
+    )
+    assert float(str(by_cp[120]["best_dev_matched_ll_delta_vs_clob"])) < float(
+        str(by_cp[60]["best_dev_matched_ll_delta_vs_clob"])
+    )
+    # Explicit diagnostic checkpoint subset override selects only from requested targets
+    diag_60 = run_5m_training_pipeline(
+        db_path,
+        asset=Asset.ETH,
+        code_sha="sha",
+        minimum_final_conditions=30,
+        checkpoint_targets=(60,),
+    )
+    assert diag_60.selected_checkpoint == 60
+    assert [d["checkpoint"] for d in diag_60.checkpoint_dev_diagnostics] == [60]
+
+
+def test_f12_zero_holdout_leakage_under_tradeable_clob_relative_selection(
+    tmp_path: Path,
+) -> None:
+    db_a = tmp_path / "priced_a.sqlite3"
+    db_b = tmp_path / "priced_b.sqlite3"
+    store_a = SQLiteDirectionalCorpusRepository(db_a)
+    store_b = SQLiteDirectionalCorpusRepository(db_b)
+    store_a.initialize()
+    store_b.initialize()
+
+    rng_a = random.Random(4040)
+    rng_b = random.Random(4040)
+    for idx in range(150):
+        cond_id = f"xrp-leak-{idx:04d}"
+        cond_start = BASE_TS + timedelta(minutes=5 * idx)
+        base_outcome = idx % 2 == 0
+        is_final = idx >= 120
+        for store, rng, flip in ((store_a, rng_a, False), (store_b, rng_b, is_final)):
+            _seed_checkpoint_row(
+                store,
+                asset=Asset.XRP,
+                cond_id=cond_id,
+                cond_start=cond_start,
+                target=120,
+                signal_strength=0.55,
+                outcome_up=base_outcome,
+                rng=rng,
+                priced=True,
+                clob_mid=0.50,
+            )
+            _seed_checkpoint_row(
+                store,
+                asset=Asset.XRP,
+                cond_id=cond_id,
+                cond_start=cond_start,
+                target=30,
+                signal_strength=2.20,
+                outcome_up=base_outcome,
+                rng=rng,
+                priced=(idx % 20 < 3),
+                clob_mid=0.50 if (idx % 20 < 3) else None,
+            )
+            resolved_at = cond_start + timedelta(minutes=5, seconds=5)
+            store.attach_verified_outcome_to_condition_once(
+                condition_id=cond_id,
+                outcome={
+                    "settlement_source_kind": "OFFICIAL",
+                    "outcome_up": (not base_outcome) if flip else base_outcome,
+                    "official_resolved_at": resolved_at.isoformat(),
+                },
+                official_resolved_at=resolved_at,
+                attached_at=resolved_at + timedelta(seconds=1),
+            )
+
+    res_a = run_5m_training_pipeline(
+        db_a, asset=Asset.XRP, code_sha="sha", minimum_final_conditions=30
+    )
+    res_b = run_5m_training_pipeline(
+        db_b, asset=Asset.XRP, code_sha="sha", minimum_final_conditions=30
+    )
+    assert res_a.selected_checkpoint == 120
+    assert res_b.selected_checkpoint == 120
+    assert res_a.selected_model_family == res_b.selected_model_family
+    assert res_a.selected_regularization == res_b.selected_regularization
+    assert res_a.checkpoint_dev_diagnostics == res_b.checkpoint_dev_diagnostics
+    assert res_a.artifact_payload is not None and res_b.artifact_payload is not None
     assert res_a.artifact_payload["model"] == res_b.artifact_payload["model"]

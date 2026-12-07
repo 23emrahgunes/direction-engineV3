@@ -20,6 +20,7 @@ from direction_engine_v3.domain import Asset
 from direction_engine_v3.evaluation.five_minute_trainer import (
     DEFAULT_MIN_NET_EDGE,
     DEFAULT_UNCERTAINTY_BUFFER,
+    FIVE_MIN_CHECKPOINT_TARGETS,
     MINIMUM_FINAL_HOLDOUT_CONDITIONS,
     render_5m_benchmark_markdown,
     run_5m_training_pipeline,
@@ -53,6 +54,16 @@ def _target_assets(asset_arg: str) -> tuple[Asset, ...]:
     return (Asset(normalized),)
 
 
+def _parse_checkpoints(raw: str | None) -> tuple[int, ...]:
+    if raw is None or not raw.strip():
+        return FIVE_MIN_CHECKPOINT_TARGETS
+    parsed = tuple(dict.fromkeys(int(part.strip()) for part in raw.split(",") if part.strip()))
+    if not parsed or any(target not in FIVE_MIN_CHECKPOINT_TARGETS for target in parsed):
+        allowed = ",".join(str(t) for t in FIVE_MIN_CHECKPOINT_TARGETS)
+        raise ValueError(f"--checkpoints must be a comma-separated subset of {allowed}")
+    return parsed
+
+
 def run_cli(
     *,
     db_path: Path,
@@ -64,6 +75,7 @@ def run_cli(
     artifact_dir: Path,
     report_dir: Path,
     code_sha: str,
+    checkpoint_targets: tuple[int, ...] = FIVE_MIN_CHECKPOINT_TARGETS,
 ) -> dict[str, object]:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +90,7 @@ def run_cli(
             minimum_final_conditions=minimum_final_conditions,
             min_net_edge=min_net_edge,
             uncertainty_buffer=uncertainty_buffer,
+            checkpoint_targets=checkpoint_targets,
         )
         report_path = report_dir / f"five_min_{asset.value.lower()}_benchmark.md"
         report_path.write_text(render_5m_benchmark_markdown(result), encoding="utf-8")
@@ -98,6 +111,7 @@ def run_cli(
             "selected_model_family": result.selected_model_family,
             "selected_regularization": result.selected_regularization,
             "failed_gates": list(result.failed_gates),
+            "checkpoint_dev_diagnostics": list(result.checkpoint_dev_diagnostics),
             "report_path": str(report_path),
             "artifact_path": None if artifact_path is None else str(artifact_path),
             "artifact_checksum": (
@@ -114,6 +128,7 @@ def run_cli(
         "db_path": str(db_path),
         "code_sha": code_sha,
         "schema_version": schema_version,
+        "checkpoint_targets": list(checkpoint_targets),
         "assets": summary_by_asset,
         "artifact_status": "RESEARCH_ONLY",
         "execution_permission": "NONE",
@@ -159,6 +174,11 @@ def main() -> int:
         help="Minimum unique conditions required in the final chronological holdout",
     )
     parser.add_argument(
+        "--checkpoints",
+        default=None,
+        help="Optional comma-separated subset of checkpoints (default: 120,90,60,45,30)",
+    )
+    parser.add_argument(
         "--artifact-dir",
         type=Path,
         default=Path("runtime/model_artifacts"),
@@ -186,6 +206,7 @@ def main() -> int:
         artifact_dir=args.artifact_dir,
         report_dir=args.report_dir,
         code_sha=_resolve_code_sha(args.code_sha),
+        checkpoint_targets=_parse_checkpoints(args.checkpoints),
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

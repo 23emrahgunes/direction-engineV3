@@ -19,7 +19,7 @@ import json
 import math
 import random
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -447,6 +447,7 @@ class FiveMinTrainingResult:
     gate_table: tuple[dict[str, str], ...]
     failed_gates: tuple[str, ...]
     artifact_payload: dict[str, object] | None
+    checkpoint_dev_diagnostics: tuple[dict[str, object], ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -460,6 +461,7 @@ class FiveMinTrainingResult:
             "selected_regularization": self.selected_regularization,
             "selected_feature_names": list(self.selected_feature_names),
             "development_folds": [item.as_dict() for item in self.development_folds],
+            "checkpoint_dev_diagnostics": list(self.checkpoint_dev_diagnostics),
             "benchmarks": {key: value.as_dict() for key, value in self.benchmarks.items()},
             "winner_metrics": (
                 None if self.winner_metrics is None else self.winner_metrics.as_dict()
@@ -757,8 +759,17 @@ def run_5m_training_pipeline(
     minimum_final_conditions: int = MINIMUM_FINAL_HOLDOUT_CONDITIONS,
     min_net_edge: float = DEFAULT_MIN_NET_EDGE,
     uncertainty_buffer: float = DEFAULT_UNCERTAINTY_BUFFER,
+    checkpoint_targets: Sequence[int] = FIVE_MIN_CHECKPOINT_TARGETS,
 ) -> FiveMinTrainingResult:
     """Train, calibrate, and benchmark one 5m asset bucket against 3 baselines."""
+
+    normalized_targets = tuple(dict.fromkeys(int(t) for t in checkpoint_targets))
+    if not normalized_targets or any(
+        t not in FIVE_MIN_CHECKPOINT_TARGETS for t in normalized_targets
+    ):
+        raise ValueError(
+            f"checkpoint_targets must be a non-empty subset of {FIVE_MIN_CHECKPOINT_TARGETS}"
+        )
 
     dataset = load_5m_dataset(
         db_path, asset=asset, code_sha=code_sha, schema_version=schema_version
@@ -780,51 +791,185 @@ def run_5m_training_pipeline(
         )
 
     all_folds: list[FiveMinFoldSummary] = []
+    # Tradeable candidates ranked strictly on dev walk-forward matched CLOB-relative deltas:
+    # (matched_ll_delta, matched_br_delta, avg_ll, avg_br, -target, target, family, reg, pen)
+    tradeable_candidates: list[tuple[float, float, float, float, int, int, str, str, float]] = []
+    # Fallback candidates for unpriced synthetic datasets (fail-closed in final holdout gates):
     # (avg_log_loss, avg_brier, checkpoint, model_family, reg_name, penalty)
-    scored_candidates: list[tuple[float, float, int, str, str, float]] = []
-    for target in FIVE_MIN_CHECKPOINT_TARGETS:
-        target_dev = tuple(c for c in dev if target in c.examples_by_target)
-        folds = _walk_forward_folds(target_dev)
-        if not folds:
-            continue
-        for family in ("L2_LOGISTIC", "RESIDUAL_LOGISTIC_ON_PHI"):
-            for reg_name, penalty in REGULARIZATION_GRID:
-                family_folds: list[FiveMinFoldSummary] = []
-                for idx, (train_c, val_c) in enumerate(folds, start=1):
-                    # F12: Select features strictly inside each fold's training split.
-                    train_examples = tuple(
-                        c.examples_by_target[target]
-                        for c in train_c
-                        if target in c.examples_by_target
-                    )
-                    if family == "RESIDUAL_LOGISTIC_ON_PHI" and not _phi_available(train_examples):
-                        continue
-                    fold_features = _select_dev_feature_names(train_examples)
-                    fold_summary = _evaluate_fold(
-                        idx,
-                        target,
-                        family,
-                        reg_name,
-                        penalty,
-                        fold_features,
-                        train_c,
-                        val_c,
-                    )
-                    if fold_summary is not None:
-                        family_folds.append(fold_summary)
-                        all_folds.append(fold_summary)
-                if family_folds:
-                    avg_ll = sum(f.challenger_log_loss for f in family_folds) / len(family_folds)
-                    avg_br = sum(f.challenger_brier for f in family_folds) / len(family_folds)
-                    scored_candidates.append((avg_ll, avg_br, target, family, reg_name, penalty))
+    fallback_candidates: list[tuple[float, float, int, str, str, float]] = []
+    checkpoint_diagnostics: list[dict[str, object]] = []
 
-    if not scored_candidates:
+    for target in normalized_targets:
+        target_dev = tuple(c for c in dev if target in c.examples_by_target)
+        dev_examples = tuple(c.examples_by_target[target] for c in target_dev)
+        dev_count = len(dev_examples)
+        dev_pricing_coverage = (
+            sum(1 for ex in dev_examples if ex.valuation.both_sides_priced) / dev_count
+            if dev_count
+            else 0.0
+        )
+        dev_clob_coverage = (
+            sum(
+                1
+                for ex in dev_examples
+                if ex.valuation.implied_p_up_mid is not None
+                and 0.0 < ex.valuation.implied_p_up_mid < 1.0
+            )
+            / dev_count
+            if dev_count
+            else 0.0
+        )
+        dev_tradeable = (
+            dev_pricing_coverage >= MINIMUM_PRICING_COVERAGE
+            and dev_clob_coverage >= MINIMUM_PRICING_COVERAGE
+        )
+
+        folds = _walk_forward_folds(target_dev)
+        best_raw_ll: float | None = None
+        best_matched_ll_delta: float | None = None
+        best_matched_br_delta: float | None = None
+        best_matched_family: str | None = None
+        best_matched_reg: str | None = None
+        matched_candidate_found = False
+
+        if folds:
+            for family in ("L2_LOGISTIC", "RESIDUAL_LOGISTIC_ON_PHI"):
+                for reg_name, penalty in REGULARIZATION_GRID:
+                    family_folds: list[FiveMinFoldSummary] = []
+                    for idx, (train_c, val_c) in enumerate(folds, start=1):
+                        # F12: Select features strictly inside each fold's training split.
+                        train_examples = tuple(
+                            c.examples_by_target[target]
+                            for c in train_c
+                            if target in c.examples_by_target
+                        )
+                        if family == "RESIDUAL_LOGISTIC_ON_PHI" and not _phi_available(
+                            train_examples
+                        ):
+                            continue
+                        fold_features = _select_dev_feature_names(train_examples)
+                        fold_summary = _evaluate_fold(
+                            idx,
+                            target,
+                            family,
+                            reg_name,
+                            penalty,
+                            fold_features,
+                            train_c,
+                            val_c,
+                        )
+                        if fold_summary is not None:
+                            family_folds.append(fold_summary)
+                            all_folds.append(fold_summary)
+                    if family_folds:
+                        avg_ll = sum(f.challenger_log_loss for f in family_folds) / len(
+                            family_folds
+                        )
+                        avg_br = sum(f.challenger_brier for f in family_folds) / len(family_folds)
+                        if best_raw_ll is None or avg_ll < best_raw_ll:
+                            best_raw_ll = avg_ll
+                        fallback_candidates.append(
+                            (avg_ll, avg_br, target, family, reg_name, penalty)
+                        )
+                        matched_folds = tuple(
+                            f
+                            for f in family_folds
+                            if f.matched_clob_count > 0
+                            and f.challenger_matched_clob_log_loss is not None
+                            and f.clob_log_loss is not None
+                            and f.challenger_matched_clob_brier is not None
+                            and f.clob_brier is not None
+                        )
+                        if matched_folds:
+                            matched_candidate_found = True
+                            avg_matched_ll_delta = sum(
+                                f.challenger_matched_clob_log_loss - f.clob_log_loss
+                                for f in matched_folds
+                                if f.challenger_matched_clob_log_loss is not None
+                                and f.clob_log_loss is not None
+                            ) / len(matched_folds)
+                            avg_matched_br_delta = sum(
+                                f.challenger_matched_clob_brier - f.clob_brier
+                                for f in matched_folds
+                                if f.challenger_matched_clob_brier is not None
+                                and f.clob_brier is not None
+                            ) / len(matched_folds)
+                            if best_matched_ll_delta is None or (
+                                avg_matched_ll_delta,
+                                avg_matched_br_delta,
+                            ) < (
+                                best_matched_ll_delta,
+                                (
+                                    best_matched_br_delta
+                                    if best_matched_br_delta is not None
+                                    else float("inf")
+                                ),
+                            ):
+                                best_matched_ll_delta = avg_matched_ll_delta
+                                best_matched_br_delta = avg_matched_br_delta
+                                best_matched_family = family
+                                best_matched_reg = reg_name
+                            if dev_tradeable:
+                                tradeable_candidates.append(
+                                    (
+                                        avg_matched_ll_delta,
+                                        avg_matched_br_delta,
+                                        avg_ll,
+                                        avg_br,
+                                        -target,
+                                        target,
+                                        family,
+                                        reg_name,
+                                        penalty,
+                                    )
+                                )
+
+        if not folds:
+            eligibility_reason = "INSUFFICIENT_DEV_FOLDS"
+        elif not dev_tradeable:
+            eligibility_reason = "BELOW_MIN_DEV_COVERAGE"
+        elif not matched_candidate_found:
+            eligibility_reason = "NO_MATCHED_CLOB_FOLDS"
+        else:
+            eligibility_reason = "ELIGIBLE"
+
+        checkpoint_diagnostics.append(
+            {
+                "checkpoint": target,
+                "dev_conditions": dev_count,
+                "dev_pricing_coverage": dev_pricing_coverage,
+                "dev_clob_coverage": dev_clob_coverage,
+                "eligible": eligibility_reason == "ELIGIBLE",
+                "eligibility_reason": eligibility_reason,
+                "best_dev_matched_ll_delta_vs_clob": best_matched_ll_delta,
+                "best_dev_matched_brier_delta_vs_clob": best_matched_br_delta,
+                "best_dev_avg_log_loss": best_raw_ll,
+                "best_dev_model_family": best_matched_family,
+                "best_dev_regularization": best_matched_reg,
+            }
+        )
+
+    if not tradeable_candidates and not fallback_candidates:
         return _insufficient(
             dataset, f"{prefix}_INSUFFICIENT_EVIDENCE", "DEVELOPMENT_WALK_FORWARD_INSUFFICIENT"
         )
 
-    scored_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
-    _, _, sel_target, sel_family, sel_reg_name, sel_penalty = scored_candidates[0]
+    if tradeable_candidates:
+        tradeable_candidates.sort(
+            key=lambda item: (
+                item[0],
+                item[1],
+                item[2],
+                item[3],
+                item[4],
+                item[6],
+                item[7],
+            )
+        )
+        _, _, _, _, _, sel_target, sel_family, sel_reg_name, sel_penalty = tradeable_candidates[0]
+    else:
+        fallback_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        _, _, sel_target, sel_family, sel_reg_name, sel_penalty = fallback_candidates[0]
     dev_target_examples = tuple(
         c.examples_by_target[sel_target] for c in dev if sel_target in c.examples_by_target
     )
@@ -1006,6 +1151,7 @@ def run_5m_training_pipeline(
         gate_table=gate_table,
         failed_gates=failed_gates,
         artifact_payload=artifact_payload,
+        checkpoint_dev_diagnostics=tuple(checkpoint_diagnostics),
     )
 
 
@@ -1159,6 +1305,34 @@ def render_5m_benchmark_markdown(result: FiveMinTrainingResult) -> str:
                 f"- Positive EV Resample Fraction: `{_fmt_opt(unc.positive_ev_fraction)}`",
             ]
         )
+    if result.checkpoint_dev_diagnostics:
+        lines.extend(
+            [
+                "",
+                "## Development Checkpoint Eligibility & Ranking",
+                "",
+                "| Checkpoint | Dev Cond | Dev Pricing Cov | Dev CLOB Cov | Eligible | Reason | "
+                "Best Dev Matched LL Delta vs CLOB | Best Dev Avg LogLoss | Best Dev Candidate |",
+                "|---|---:|---:|---:|---|---|---:|---:|---|",
+            ]
+        )
+        for diag in result.checkpoint_dev_diagnostics:
+            pricing_cov = _finite_float(diag.get("dev_pricing_coverage"))
+            clob_cov = _finite_float(diag.get("dev_clob_coverage"))
+            matched_ll_delta = _finite_float(diag.get("best_dev_matched_ll_delta_vs_clob"))
+            avg_ll = _finite_float(diag.get("best_dev_avg_log_loss"))
+            family = diag.get("best_dev_model_family")
+            reg = diag.get("best_dev_regularization")
+            candidate_label = f"{family} ({reg})" if family and reg else "n/a"
+            pricing_str = f"{pricing_cov:.2%}" if pricing_cov is not None else "n/a"
+            clob_str = f"{clob_cov:.2%}" if clob_cov is not None else "n/a"
+            eligible_str = "YES" if bool(diag.get("eligible")) else "NO"
+            lines.append(
+                f"| {diag.get('checkpoint')}s | {diag.get('dev_conditions')} | "
+                f"{pricing_str} | {clob_str} | {eligible_str} | "
+                f"`{diag.get('eligibility_reason')}` | {_fmt_opt(matched_ll_delta)} | "
+                f"{_fmt_opt(avg_ll)} | {candidate_label} |"
+            )
     lines.extend(["", "## GO/NO-GO Gates", "", "| Gate | Result | Evidence |", "|---|---|---|"])
     for gate in result.gate_table:
         lines.append(f"| {gate['gate']} | {gate['result']} | {gate['evidence']} |")
