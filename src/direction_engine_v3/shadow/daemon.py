@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import signal
 import subprocess
@@ -205,7 +206,31 @@ _KELLY_SIZING_POLICY = KellySizingPolicy(
 )
 _PAPER_SETTLEMENT_SCAN_TIMEOUT_SECONDS = 20.0
 _SETTLEMENT_AND_REPORT_INTERVAL_SECONDS = 30.0
+DEFAULT_SHADOW_EVIDENCE_RETENTION_HOURS = 24.0
+_SHADOW_EVIDENCE_PRUNE_INTERVAL_SECONDS = 1800.0
 _BUCKET_COLLECTION_TIMEOUT_SECONDS = 75.0
+
+
+def _resolve_shadow_retention_hours(
+    env: Mapping[str, str] | None = None,
+) -> float | None:
+    source = os.environ if env is None else env
+    raw = source.get("SHADOW_EVIDENCE_RETENTION_HOURS")
+    if raw is None or not raw.strip():
+        return DEFAULT_SHADOW_EVIDENCE_RETENTION_HOURS
+    try:
+        hours = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"SHADOW_EVIDENCE_RETENTION_HOURS must be a non-negative number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(hours) or hours < 0.0:
+        raise ValueError(
+            f"SHADOW_EVIDENCE_RETENTION_HOURS must be finite and >= 0, got {raw!r}"
+        )
+    if hours == 0.0:
+        return None
+    return hours
 _PAPER_MODEL_MAX_TRAINING_RECORDS_PER_BUCKET = 2_000
 _DIRECTIONAL_CHECKPOINT_TARGETS_SECONDS = (120, 90, 60, 45, 30)
 _DIRECTIONAL_CHECKPOINT_TOLERANCE_SECONDS = 10
@@ -1004,11 +1029,19 @@ class ShadowDaemon:
         settlement_interval_seconds: float = 0.0,
         model_artifact_dir: Path | None = None,
         promotion_store_path: Path | None = None,
+        shadow_retention_hours: float | None = None,
+        shadow_prune_interval_seconds: float = _SHADOW_EVIDENCE_PRUNE_INTERVAL_SECONDS,
     ) -> None:
         if poll_seconds <= 0:
             raise ValueError("poll_seconds must be positive")
         if settlement_interval_seconds < 0:
             raise ValueError("settlement_interval_seconds must be non-negative")
+        if shadow_retention_hours is not None and (
+            not math.isfinite(shadow_retention_hours) or shadow_retention_hours <= 0.0
+        ):
+            raise ValueError("shadow_retention_hours must be positive when configured")
+        if not math.isfinite(shadow_prune_interval_seconds) or shadow_prune_interval_seconds < 0.0:
+            raise ValueError("shadow_prune_interval_seconds must be non-negative")
         self._data_client = data_client
         self._paper_repository = paper_repository
         self._shadow_repository = shadow_repository
@@ -1019,6 +1052,8 @@ class ShadowDaemon:
         self._clock = clock or SystemClock()
         self._poll_seconds = poll_seconds
         self._settlement_interval_seconds = settlement_interval_seconds
+        self._shadow_retention_hours = shadow_retention_hours
+        self._shadow_prune_interval_seconds = shadow_prune_interval_seconds
         self._model_artifact_dir = model_artifact_dir
         self._promotion_store_path = (
             promotion_store_path
@@ -1031,6 +1066,7 @@ class ShadowDaemon:
         )
         self._last_settlement_at: datetime | None = None
         self._last_report_at: datetime | None = None
+        self._last_prune_at: datetime | None = None
         self.reload_models()
         self._sol5m_frozen_challenger: P23FrozenChallenger | None = None
 
@@ -1275,6 +1311,33 @@ class ShadowDaemon:
                 ),
                 self._report_dir,
             )
+        prune_due = self._shadow_retention_hours is not None and (
+            self._shadow_prune_interval_seconds <= 0.0
+            or self._last_prune_at is None
+            or (completed_at - self._last_prune_at).total_seconds()
+            >= self._shadow_prune_interval_seconds
+        )
+        if prune_due and self._shadow_retention_hours is not None:
+            self._last_prune_at = completed_at
+            cutoff = completed_at - timedelta(hours=self._shadow_retention_hours)
+            try:
+                deleted = self._shadow_repository.prune_old_events(older_than=cutoff)
+            except ShadowStorageBusy as exc:
+                _shadow_runtime_log(
+                    "SHADOW_EVIDENCE_PRUNE_BUSY",
+                    window_id=self._evidence_window.window_id,
+                    cutoff=cutoff.isoformat(),
+                    error=str(exc),
+                )
+            else:
+                if deleted > 0:
+                    _shadow_runtime_log(
+                        "SHADOW_EVIDENCE_PRUNED",
+                        window_id=self._evidence_window.window_id,
+                        cutoff=cutoff.isoformat(),
+                        retention_hours=self._shadow_retention_hours,
+                        deleted_rows=deleted,
+                    )
         _shadow_runtime_log(
             "REAL_SHADOW_CYCLE_DONE",
             cycle_id=cycle_id,
@@ -4288,6 +4351,7 @@ async def run_daemon(
             settlement_interval_seconds=_SETTLEMENT_AND_REPORT_INTERVAL_SECONDS,
             model_artifact_dir=model_artifact_dir,
             promotion_store_path=promotion_store_path,
+            shadow_retention_hours=_resolve_shadow_retention_hours(),
         )
         _shadow_runtime_log(
             "SHADOW_DAEMON_CONSTRUCT_DONE",

@@ -16,6 +16,9 @@ PRE_DEPLOY_BACKUP_MANIFEST=""
 ORPHAN_SHADOW_DAEMON_COUNT=0
 ORPHAN_SHADOW_DAEMON_CLEANED=0
 ORPHAN_SHADOW_DAEMON_KILLED=0
+SHADOW_EVIDENCE_RETENTION_HOURS="${SHADOW_EVIDENCE_RETENTION_HOURS:-24}"
+KEEP_PRE_DEPLOY_BACKUPS="${KEEP_PRE_DEPLOY_BACKUPS:-1}"
+MIN_FREE_DISK_HEADROOM_BYTES="${MIN_FREE_DISK_HEADROOM_BYTES:-1073741824}"
 
 PROJECT_UNITS=(
   "direction-engine-v3-shadow.service"
@@ -172,6 +175,126 @@ ensure_runtime_writable_by_service_user() {
     -exec chown ubuntu:ubuntu {} +
 }
 
+compact_shadow_evidence_before_backup() {
+  STAGE="shadow-evidence-compact"
+  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' - '$PROJECT_DIR/runtime/data/shadow_evidence.sqlite3' '$SHADOW_EVIDENCE_RETENTION_HOURS' '$MIN_FREE_DISK_HEADROOM_BYTES'" <<'PY'
+import json
+import shutil
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+db_path = Path(sys.argv[1])
+retention_hours = float(sys.argv[2])
+min_headroom_bytes = int(sys.argv[3])
+
+if not db_path.is_file() or retention_hours <= 0:
+    print(
+        "SHADOW_EVIDENCE_COMPACTED "
+        + json.dumps(
+            {
+                "status": "SKIPPED_NOT_APPLICABLE",
+                "exists": db_path.is_file(),
+                "retention_hours": retention_hours,
+            },
+            sort_keys=True,
+        )
+    )
+    raise SystemExit(0)
+
+bytes_before = db_path.stat().st_size
+cutoff = (datetime.now(timezone.utc) - timedelta(hours=retention_hours)).isoformat()
+preserved_types = ("REAL_SHADOW_CYCLE", "PAPER_SETTLEMENT_SCAN")
+deleted_rows = 0
+vacuumed = False
+vacuum_status = "NOT_NEEDED"
+
+conn = sqlite3.connect(str(db_path), timeout=30.0)
+try:
+    tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "shadow_events" in tables:
+        protected_ids = []
+        for event_type in preserved_types:
+            row = conn.execute(
+                "SELECT event_id FROM shadow_events WHERE event_type=? ORDER BY observed_at DESC LIMIT 1",
+                (event_type,),
+            ).fetchone()
+            if row is not None:
+                protected_ids.append(str(row[0]))
+
+        if protected_ids:
+            placeholders = ",".join("?" for _ in protected_ids)
+            cursor = conn.execute(
+                f"DELETE FROM shadow_events WHERE observed_at < ? AND event_id NOT IN ({placeholders})",
+                (cutoff, *protected_ids),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM shadow_events WHERE observed_at < ?",
+                (cutoff,),
+            )
+        deleted_rows = max(0, int(cursor.rowcount or 0))
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shadow_events_observed ON shadow_events(observed_at ASC)"
+        )
+        conn.commit()
+
+    page_count_row = conn.execute("PRAGMA page_count;").fetchone()
+    freelist_row = conn.execute("PRAGMA freelist_count;").fetchone()
+    page_count = int(page_count_row[0] or 0) if page_count_row else 0
+    freelist_count = int(freelist_row[0] or 0) if freelist_row else 0
+    freelist_ratio = (freelist_count / page_count) if page_count > 0 else 0.0
+    vacuum_needed = deleted_rows > 0 or freelist_ratio >= 0.20
+
+    if vacuum_needed:
+        free_bytes = shutil.disk_usage(db_path.parent).free
+        required_bytes = bytes_before + min_headroom_bytes
+        if free_bytes >= required_bytes:
+            conn.execute("VACUUM;")
+            integrity_rows = conn.execute("PRAGMA integrity_check;").fetchall()
+            if integrity_rows != [("ok",)]:
+                print(
+                    json.dumps(
+                        {
+                            "status": "SHADOW_EVIDENCE_COMPACT_INTEGRITY_FAILED",
+                            "integrity_check": "; ".join(str(r[0]) for r in integrity_rows),
+                        },
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                )
+                raise SystemExit(28)
+            vacuumed = True
+            vacuum_status = "VACUUMED"
+        else:
+            vacuum_status = "SHADOW_EVIDENCE_COMPACT_SKIPPED_LOW_DISK"
+finally:
+    conn.close()
+
+bytes_after = db_path.stat().st_size
+print(
+    "SHADOW_EVIDENCE_COMPACTED "
+    + json.dumps(
+        {
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "deleted_rows": deleted_rows,
+            "retention_hours": retention_hours,
+            "vacuumed": vacuumed,
+            "vacuum_status": vacuum_status,
+        },
+        sort_keys=True,
+    )
+)
+PY
+}
+
 backup_runtime_databases_before_start() {
   STAGE="pre-deploy-backup"
   local backup_stamp prev_short
@@ -183,20 +306,79 @@ backup_runtime_databases_before_start() {
   PRE_DEPLOY_BACKUP_DIR="$PAPER_ARCHIVE_DIR/pre_deploy_${backup_stamp}_${prev_short}"
   PRE_DEPLOY_BACKUP_MANIFEST="$PRE_DEPLOY_BACKUP_DIR/manifest.json"
   install -d -o ubuntu -g ubuntu "$PRE_DEPLOY_BACKUP_DIR"
-  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' - '$PROJECT_DIR/runtime/data' '$PRE_DEPLOY_BACKUP_DIR' '$PREVIOUS_SHA' '$EXPECTED_SHA'" <<'PY'
+  sudo -H -u ubuntu bash -lc "cd '$PROJECT_DIR' && '$PY' - '$PROJECT_DIR/runtime/data' '$PRE_DEPLOY_BACKUP_DIR' '$PREVIOUS_SHA' '$EXPECTED_SHA' '$PAPER_ARCHIVE_DIR' '$KEEP_PRE_DEPLOY_BACKUPS' '$MIN_FREE_DISK_HEADROOM_BYTES'" <<'PY'
 import hashlib
 import json
+import shutil
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-data_dir_raw, backup_dir_raw, previous_sha, expected_sha = sys.argv[1:]
+(
+    data_dir_raw,
+    backup_dir_raw,
+    previous_sha,
+    expected_sha,
+    archive_dir_raw,
+    keep_backups_raw,
+    min_headroom_raw,
+) = sys.argv[1:]
 data_dir = Path(data_dir_raw)
 backup_dir = Path(backup_dir_raw)
+archive_dir = Path(archive_dir_raw)
+keep_backups = max(1, int(keep_backups_raw))
+min_headroom_bytes = max(0, int(min_headroom_raw))
 manifest_path = backup_dir / "manifest.json"
 
+
+def prune_pre_deploy_dirs(keep_other_count: int, *, exclude_dir: Path) -> list[str]:
+    archive_real = archive_dir.resolve()
+    exclude_real = exclude_dir.resolve()
+    candidates = sorted(
+        entry
+        for entry in archive_real.iterdir()
+        if entry.is_dir()
+        and entry.name.startswith("pre_deploy_")
+        and entry.parent.resolve() == archive_real
+        and entry.resolve() != exclude_real
+    )
+    remove_count = max(0, len(candidates) - keep_other_count)
+    pruned: list[str] = []
+    for old_dir in candidates[:remove_count]:
+        shutil.rmtree(old_dir)
+        pruned.append(old_dir.name)
+    return pruned
+
+
 db_paths = sorted(p for p in data_dir.glob("*.sqlite3") if p.is_file()) if data_dir.exists() else []
+total_db_bytes = sum(p.stat().st_size for p in db_paths)
+pruned_old_backups: list[str] = []
+
+free_bytes = shutil.disk_usage(archive_dir).free
+if free_bytes < total_db_bytes + min_headroom_bytes:
+    pruned_old_backups.extend(prune_pre_deploy_dirs(0, exclude_dir=backup_dir))
+    free_bytes = shutil.disk_usage(archive_dir).free
+
+if free_bytes < total_db_bytes + min_headroom_bytes:
+    if backup_dir.exists() and not any(backup_dir.iterdir()):
+        backup_dir.rmdir()
+    print(
+        json.dumps(
+            {
+                "status": "PRE_DEPLOY_BACKUP_INSUFFICIENT_DISK",
+                "free_bytes": free_bytes,
+                "required_bytes": total_db_bytes + min_headroom_bytes,
+                "total_db_bytes": total_db_bytes,
+                "min_headroom_bytes": min_headroom_bytes,
+                "pruned_old_backups": pruned_old_backups,
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+    raise SystemExit(27)
+
 files = []
 pre_deploy_ledger_counts = {}
 
@@ -256,6 +438,8 @@ for src_path in db_paths:
         }
     )
 
+pruned_old_backups.extend(prune_pre_deploy_dirs(max(0, keep_backups - 1), exclude_dir=backup_dir))
+
 manifest = {
     "created_at": datetime.now(timezone.utc).isoformat(),
     "previous_sha": previous_sha,
@@ -264,6 +448,7 @@ manifest = {
     "integrity_all_ok": True,
     "file_count": len(files),
     "files": files,
+    "pruned_old_backups": pruned_old_backups,
     "pre_deploy_ledger_counts": pre_deploy_ledger_counts,
 }
 manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
@@ -275,6 +460,7 @@ print(
             "previous_sha": previous_sha,
             "file_count": len(files),
             "files": [f["name"] for f in files],
+            "pruned_old_backups": pruned_old_backups,
             "integrity_all_ok": True,
         },
         sort_keys=True,
@@ -1035,6 +1221,7 @@ main() {
   stop_project_runtime_units
   cleanup_orphan_shadow_daemons
   ensure_runtime_writable_by_service_user
+  compact_shadow_evidence_before_backup
   backup_runtime_databases_before_start
   install_project_units
   start_shadow_and_wait_ready

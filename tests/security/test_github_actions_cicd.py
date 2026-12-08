@@ -389,3 +389,48 @@ def test_oidc_setup_doc_warns_against_static_or_root_credentials() -> None:
     assert "AdministratorAccess" in source
     assert "direction-engine-v3-github-deploy-role" in source
     assert "aws iam create-role" in source
+
+
+def test_deploy_workflow_timeout_exceeds_ssm_execution_timeout() -> None:
+    parsed = yaml.safe_load(DEPLOY_WORKFLOW.read_text(encoding="utf-8"))
+    deploy_job = parsed["jobs"]["deploy"]
+
+    assert int(deploy_job["timeout-minutes"]) >= 20
+
+
+def test_deploy_script_compacts_shadow_evidence_rotates_backups_and_guards_disk() -> None:
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+
+    assert "SHADOW_EVIDENCE_RETENTION_HOURS=" in source
+    assert "KEEP_PRE_DEPLOY_BACKUPS=" in source
+    assert "MIN_FREE_DISK_HEADROOM_BYTES=" in source
+    assert "compact_shadow_evidence_before_backup()" in source
+    assert "SHADOW_EVIDENCE_COMPACTED" in source
+    assert "SHADOW_EVIDENCE_COMPACT_SKIPPED_LOW_DISK" in source
+    assert "SHADOW_EVIDENCE_COMPACT_INTEGRITY_FAILED" in source
+    assert "raise SystemExit(28)" in source
+    assert "prune_pre_deploy_dirs" in source
+    assert "PRE_DEPLOY_BACKUP_INSUFFICIENT_DISK" in source
+    assert "raise SystemExit(27)" in source
+    assert "pruned_old_backups" in source
+
+    compact_block = source[
+        source.index("compact_shadow_evidence_before_backup()") : source.index(
+            "backup_runtime_databases_before_start()"
+        )
+    ]
+    assert "shadow_evidence.sqlite3" in compact_block
+    assert "directional_corpus.sqlite3" not in compact_block
+    assert "paper.sqlite3" not in compact_block
+    assert "price_to_beat.sqlite3" not in compact_block
+
+    main_block = source[source.index("main() {") :]
+    assert main_block.index("ensure_runtime_writable_by_service_user") < main_block.index(
+        "compact_shadow_evidence_before_backup"
+    )
+    assert main_block.index("compact_shadow_evidence_before_backup") < main_block.index(
+        "backup_runtime_databases_before_start"
+    )
+    assert main_block.index("backup_runtime_databases_before_start") < main_block.index(
+        "install_project_units"
+    )

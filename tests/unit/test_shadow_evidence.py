@@ -1,5 +1,6 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,14 @@ from direction_engine_v3.shadow import (
     ShadowSummary,
     StructuralEvidence,
     build_shadow_summary,
+)
+from direction_engine_v3.shadow.daemon import (
+    DEFAULT_SHADOW_EVIDENCE_RETENTION_HOURS,
+    _resolve_shadow_retention_hours,
+)
+from direction_engine_v3.shadow.storage import (
+    ShadowStorageUnavailable,
+    SQLiteShadowRepository,
 )
 
 
@@ -120,3 +129,111 @@ def test_shadow_summary_requires_all_twelve_buckets_and_live_disabled() -> None:
             real_order_submission=False,
             status="bad",
         )
+
+
+def test_shadow_repository_prunes_old_events_preserving_windows_and_latest_sentinels(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shadow_evidence.sqlite3"
+    repo = SQLiteShadowRepository(db_path)
+    repo.initialize()
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    old_ts = now - timedelta(hours=30)
+    older_ts = now - timedelta(hours=36)
+    recent_ts = now - timedelta(hours=2)
+
+    repo.save_window_once(window_id="win-old", payload={"kind": "window"}, started_at=older_ts)
+    for idx in range(5):
+        repo.append_event(
+            event_id=f"pipe-old-{idx}",
+            window_id="win-old",
+            event_type="MARKET_DATA_PIPELINE",
+            bucket_key="BTC-5m",
+            payload={"i": idx},
+            observed_at=older_ts + timedelta(seconds=idx),
+        )
+    repo.append_event(
+        event_id="pipe-recent",
+        window_id="win-old",
+        event_type="MARKET_DATA_PIPELINE",
+        bucket_key="BTC-5m",
+        payload={"recent": True},
+        observed_at=recent_ts,
+    )
+    # Two old REAL_SHADOW_CYCLE rows and two old PAPER_SETTLEMENT_SCAN rows:
+    # Only the older ones should be deleted; the single latest of each MUST survive!
+    repo.append_event(
+        event_id="cycle-older",
+        window_id="win-old",
+        event_type="REAL_SHADOW_CYCLE",
+        bucket_key=None,
+        payload={"seq": 1},
+        observed_at=older_ts,
+    )
+    repo.append_event(
+        event_id="cycle-latest-old",
+        window_id="win-old",
+        event_type="REAL_SHADOW_CYCLE",
+        bucket_key=None,
+        payload={"seq": 2},
+        observed_at=old_ts,
+    )
+    repo.append_event(
+        event_id="settle-older",
+        window_id="win-old",
+        event_type="PAPER_SETTLEMENT_SCAN",
+        bucket_key=None,
+        payload={"seq": 1},
+        observed_at=older_ts,
+    )
+    repo.append_event(
+        event_id="settle-latest-old",
+        window_id="win-old",
+        event_type="PAPER_SETTLEMENT_SCAN",
+        bucket_key=None,
+        payload={"seq": 2},
+        observed_at=old_ts,
+    )
+
+    cutoff = now - timedelta(hours=24)
+    # Bounded batch check: batch_size=2, max_batches=2 deletes at most 4 rows
+    deleted_first = repo.prune_old_events(older_than=cutoff, batch_size=2, max_batches=2)
+    assert deleted_first == 4
+    # Second pass finishes the remaining 3 eligible old rows (5 pipe + 1 cycle + 1 settle = 7 total)
+    deleted_second = repo.prune_old_events(older_than=cutoff, batch_size=2, max_batches=5)
+    assert deleted_second == 3
+    # Third pass deletes 0
+    assert repo.prune_old_events(older_than=cutoff, batch_size=2, max_batches=2) == 0
+
+    # Window row untouched
+    assert repo.window_exists("win-old") is True
+    # Counts: 1 recent pipeline + 1 preserved latest cycle + 1 preserved latest settlement
+    assert repo.event_counts() == {
+        "MARKET_DATA_PIPELINE": 1,
+        "PAPER_SETTLEMENT_SCAN": 1,
+        "REAL_SHADOW_CYCLE": 1,
+    }
+    assert repo.latest_events(event_type="REAL_SHADOW_CYCLE", limit=5)[0]["event_id"] == (
+        "cycle-latest-old"
+    )
+    assert repo.latest_events(event_type="PAPER_SETTLEMENT_SCAN", limit=5)[0]["event_id"] == (
+        "settle-latest-old"
+    )
+
+    ro_repo = SQLiteShadowRepository(db_path, read_only=True)
+    with pytest.raises(ShadowStorageUnavailable, match="read-only"):
+        ro_repo.prune_old_events(older_than=cutoff)
+
+
+def test_resolve_shadow_retention_hours_env_parsing() -> None:
+    assert _resolve_shadow_retention_hours({}) == DEFAULT_SHADOW_EVIDENCE_RETENTION_HOURS
+    assert _resolve_shadow_retention_hours({"SHADOW_EVIDENCE_RETENTION_HOURS": ""}) == (
+        DEFAULT_SHADOW_EVIDENCE_RETENTION_HOURS
+    )
+    assert _resolve_shadow_retention_hours({"SHADOW_EVIDENCE_RETENTION_HOURS": "48"}) == 48.0
+    assert _resolve_shadow_retention_hours({"SHADOW_EVIDENCE_RETENTION_HOURS": "0"}) is None
+    with pytest.raises(ValueError, match="SHADOW_EVIDENCE_RETENTION_HOURS"):
+        _resolve_shadow_retention_hours({"SHADOW_EVIDENCE_RETENTION_HOURS": "-5"})
+    with pytest.raises(ValueError, match="SHADOW_EVIDENCE_RETENTION_HOURS"):
+        _resolve_shadow_retention_hours({"SHADOW_EVIDENCE_RETENTION_HOURS": "not-a-number"})

@@ -82,7 +82,7 @@ jobs:
   deploy:
     name: Deploy exact SHA to PAPER VPS
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     needs:
       - validate
     if: needs.validate.result == 'success'

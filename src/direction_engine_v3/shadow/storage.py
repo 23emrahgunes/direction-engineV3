@@ -90,6 +90,8 @@ class SQLiteShadowRepository:
                     ON shadow_events(event_type, observed_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_shadow_events_type_bucket_observed
                     ON shadow_events(event_type, bucket_key, observed_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_shadow_events_observed
+                    ON shadow_events(observed_at ASC);
                 """
             )
             connection.commit()
@@ -127,6 +129,8 @@ class SQLiteShadowRepository:
                     ON shadow_events(event_type, observed_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_shadow_events_type_bucket_observed
                     ON shadow_events(event_type, bucket_key, observed_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_shadow_events_observed
+                    ON shadow_events(observed_at ASC);
                 """
             ),
         )
@@ -204,6 +208,77 @@ class SQLiteShadowRepository:
                 ),
             )
         )
+
+    def prune_old_events(
+        self,
+        *,
+        older_than: datetime,
+        batch_size: int = 5_000,
+        max_batches: int = 10,
+    ) -> int:
+        """Delete shadow_events older than cutoff in bounded batches.
+
+        Never touches evidence_windows and always preserves the latest row of
+        REAL_SHADOW_CYCLE and PAPER_SETTLEMENT_SCAN regardless of age.
+        """
+
+        if self._read_only:
+            raise ShadowStorageUnavailable("read-only shadow repository cannot prune events")
+        require_utc("older_than", older_than)
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if max_batches < 1:
+            raise ValueError("max_batches must be positive")
+
+        cutoff = older_than.isoformat()
+        preserved_types = ("REAL_SHADOW_CYCLE", "PAPER_SETTLEMENT_SCAN")
+        total_deleted = 0
+
+        for _ in range(max_batches):
+            batch_deleted = 0
+
+            def _delete_batch(connection: sqlite3.Connection) -> None:
+                nonlocal batch_deleted
+                protected_ids: list[str] = []
+                for event_type in preserved_types:
+                    row = connection.execute(
+                        (
+                            "SELECT event_id FROM shadow_events "
+                            "WHERE event_type=? ORDER BY observed_at DESC LIMIT 1"
+                        ),
+                        (event_type,),
+                    ).fetchone()
+                    if row is not None:
+                        protected_ids.append(str(row[0]))
+
+                if protected_ids:
+                    placeholders = ",".join("?" for _ in protected_ids)
+                    cursor = connection.execute(
+                        (
+                            "DELETE FROM shadow_events WHERE rowid IN ("
+                            "SELECT rowid FROM shadow_events "
+                            f"WHERE observed_at < ? AND event_id NOT IN ({placeholders}) "
+                            "ORDER BY observed_at ASC LIMIT ?)"
+                        ),
+                        (cutoff, *protected_ids, batch_size),
+                    )
+                else:
+                    cursor = connection.execute(
+                        (
+                            "DELETE FROM shadow_events WHERE rowid IN ("
+                            "SELECT rowid FROM shadow_events "
+                            "WHERE observed_at < ? ORDER BY observed_at ASC LIMIT ?)"
+                        ),
+                        (cutoff, batch_size),
+                    )
+                batch_deleted = max(0, int(cursor.rowcount or 0))
+
+            self._write_with_retry(_delete_batch)
+            total_deleted += batch_deleted
+            if batch_deleted < batch_size:
+                break
+
+        return total_deleted
 
     def latest_window_payload(self) -> dict[str, object] | None:
         row = self._read_one(
