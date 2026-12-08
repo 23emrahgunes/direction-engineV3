@@ -1311,33 +1311,35 @@ class ShadowDaemon:
                 ),
                 self._report_dir,
             )
-        prune_due = self._shadow_retention_hours is not None and (
-            self._shadow_prune_interval_seconds <= 0.0
-            or self._last_prune_at is None
-            or (completed_at - self._last_prune_at).total_seconds()
-            >= self._shadow_prune_interval_seconds
-        )
-        if prune_due and self._shadow_retention_hours is not None:
-            self._last_prune_at = completed_at
-            cutoff = completed_at - timedelta(hours=self._shadow_retention_hours)
-            try:
-                deleted = self._shadow_repository.prune_old_events(older_than=cutoff)
-            except ShadowStorageBusy as exc:
-                _shadow_runtime_log(
-                    "SHADOW_EVIDENCE_PRUNE_BUSY",
-                    window_id=self._evidence_window.window_id,
-                    cutoff=cutoff.isoformat(),
-                    error=str(exc),
-                )
-            else:
-                if deleted > 0:
+        if self._shadow_retention_hours is not None:
+            if self._last_prune_at is None and self._shadow_prune_interval_seconds > 0.0:
+                self._last_prune_at = completed_at
+            prune_due = self._shadow_prune_interval_seconds <= 0.0 or (
+                self._last_prune_at is not None
+                and (completed_at - self._last_prune_at).total_seconds()
+                >= self._shadow_prune_interval_seconds
+            )
+            if prune_due:
+                self._last_prune_at = completed_at
+                cutoff = completed_at - timedelta(hours=self._shadow_retention_hours)
+                try:
+                    deleted = self._shadow_repository.prune_old_events(older_than=cutoff)
+                except ShadowStorageBusy as exc:
                     _shadow_runtime_log(
-                        "SHADOW_EVIDENCE_PRUNED",
+                        "SHADOW_EVIDENCE_PRUNE_BUSY",
                         window_id=self._evidence_window.window_id,
                         cutoff=cutoff.isoformat(),
-                        retention_hours=self._shadow_retention_hours,
-                        deleted_rows=deleted,
+                        error=str(exc),
                     )
+                else:
+                    if deleted > 0:
+                        _shadow_runtime_log(
+                            "SHADOW_EVIDENCE_PRUNED",
+                            window_id=self._evidence_window.window_id,
+                            cutoff=cutoff.isoformat(),
+                            retention_hours=self._shadow_retention_hours,
+                            deleted_rows=deleted,
+                        )
         _shadow_runtime_log(
             "REAL_SHADOW_CYCLE_DONE",
             cycle_id=cycle_id,

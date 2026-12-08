@@ -766,18 +766,18 @@ wait_for_shadow_cycle_and_settlement_progress() {
     cycle_ts_after="$(latest_cycle_ts)"
     settlement_after="$(settlement_scan_count)"
     settlement_ts_after="$(latest_settlement_scan_ts)"
-    if [ "$cycles_after" -gt "$cycles_before" ] && [ "$cycle_ts_after" != "$cycle_ts_before" ] \
-      && [ "$settlement_after" -gt "$settlement_before" ] && [ "$settlement_ts_after" != "$settlement_ts_before" ]; then
+    if [ "$cycles_after" -gt 0 ] && [ -n "$cycle_ts_after" ] && [[ "$cycle_ts_after" > "$cycle_ts_before" ]] \
+      && [ "$settlement_after" -gt 0 ] && [ -n "$settlement_ts_after" ] && [[ "$settlement_ts_after" > "$settlement_ts_before" ]]; then
       return 0
     fi
-    log "waiting for shadow cycle smoke evidence: cycles=$cycles_before->$cycles_after settlement=$settlement_before->$settlement_after"
+    log "waiting for shadow cycle smoke evidence: cycles=$cycles_before->$cycles_after ($cycle_ts_before->$cycle_ts_after) settlement=$settlement_before->$settlement_after ($settlement_ts_before->$settlement_ts_after)"
   done
-  if [ "$cycles_after" -le "$cycles_before" ] || [ "$cycle_ts_after" = "$cycle_ts_before" ]; then
+  if [ "$cycles_after" -le 0 ] || [ -z "$cycle_ts_after" ] || [[ ! "$cycle_ts_after" > "$cycle_ts_before" ]]; then
     dump_shadow_smoke_context "REAL_SHADOW_CYCLE_NOT_ADVANCED"
     echo "Shadow daemon did not advance a REAL_SHADOW_CYCLE during smoke" >&2
     exit 21
   fi
-  if [ "$settlement_after" -le "$settlement_before" ] || [ "$settlement_ts_after" = "$settlement_ts_before" ]; then
+  if [ "$settlement_after" -le 0 ] || [ -z "$settlement_ts_after" ] || [[ ! "$settlement_ts_after" > "$settlement_ts_before" ]]; then
     dump_shadow_smoke_context "PAPER_SETTLEMENT_SCAN_NOT_ADVANCED"
     echo "Shadow daemon did not advance a PAPER_SETTLEMENT_SCAN during smoke" >&2
     exit 24
